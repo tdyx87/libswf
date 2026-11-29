@@ -1401,3 +1401,42 @@ preloader 容器/计算门户时长）、修正自相矛盾的头部注释。**�
   `START` / `HOW TO PLAY`；运行时后续文本（`TIME:`、`TREATMENTS NEEDED` 等）
   同样正确本地化。
 - `swf4.swf` / `swf5.swf` 6 帧冒烟无崩溃。
+
+
+## FIX-2026-031：swf5 菜单上那条粉红色"斜向水印"其实是 HTML 标签被当成文本画出来
+
+### 问题
+swf5（Animals in the City 2，Spil 门户皮肤版）菜单屏有一条粉红色的长文字斜跨整屏，
+压在日历和 `More games` 按钮上，看起来像 `bringcenter.jp` 之类的门户水印。
+
+### 根因
+把这条文字按角度转正后逐字读出来是 `<p align="center"></p>` 这类标记本身（能看到
+`align="`、`center`、`</p>`），并不是任何域名水印。
+
+`DefineEditText`(tag 37) 的 Flags 位流里 `b1 & 0x02` 是 **HTML 标志**：该位为真时
+`InitialText` 是 HTML 片段，Flash 只渲染其中的文本内容，标签本身不可见。此前的解析
+只读了 `b0` 的 HasText/WordWrap/... 和 `b1` 的 HasFontClass/AutoSize/HasLayout/
+Border，没有读 HTML 位，于是把整段标记当普通文本交给文本排版器：
+一个 20 字符的 `<p align="center"></p>`（颜色 `#FF9999`、大字号、父级缩放）就被画成
+横跨 550px 的粉红色"标签文字"。
+
+`Girls games` 脚本字标不是缺陷：它是 `logo_mainscreen`（类
+`spilgames.bs.BrandingManager` 体系的 `branding_aligned_center`），作为
+`moregames` 按钮的 depth=6 子对象放在按钮内，是 Spil 门户皮肤的既有排布。
+
+### 修复落点
+- `include/swf/Decoder.hpp`：`EditText` 增加 `bool html`。
+- `src/Decoder.cpp`：`decodeEditText()` 读 `et->html = (b1 & 0x02) != 0;`；
+  新增 `stripHtmlMarkup()`，在 HTML 标志为真时把 `InitialText` 规范化为纯文本：
+  去掉标签、`<br>`/`<p>` 转换行、解码 `&amp;`/`&lt;`/`&gt;`/`&quot;`/`&apos;`/
+  `&nbsp;`/`&#NN;`，并折叠段落产生的多余空行。
+- 只影响带 HTML 标志的 `DefineEditText`；AS3 `TextField.text`/`htmlText` 路径不变。
+
+### 回归验证
+- `ctest -C Release --output-on-failure`：25/25 通过。
+- `swf5.swf --play-game 60`：`p_0059.png` 与修复前的差异区域恰好是
+  `(0,228)-(550,331)`（即那条标签文字），其余像素完全一致；菜单文字（
+  `Which party animal are you today?`、`More games`、日历 `Thu Jan`、
+  `English (US)`、`© www.spilgames.com`）全部保留。
+- `swf3.swf --play-game 130`：标题屏仍为 `START` / `HOW TO PLAY`（无回归）；
+  `swf4.swf` 渲染正常。

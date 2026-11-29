@@ -363,6 +363,8 @@ struct EditText {
     Color color{0, 0, 0, 255};
     bool wordWrap = false, multiline = false, password = false, readonly = false;
     bool border = false, autoSize = false;
+    // DefineEditText 的 HTML 标志：为真时 InitialText 是 HTML（标签本身不显示）。
+    bool html = false;
     std::uint16_t maxLength = 0;
     // DefineEditText HasLayout 布局（单位 twips；Align: 0=Left 1=Right 2=Center 3=Justify）
     bool hasLayout = false;

@@ -1298,6 +1298,64 @@ static std::shared_ptr<TextDef> decodeText(ByteView& bv, bool alpha) {
 // 字段顺序（与 Adobe 文档列出的顺序不同，以 JPEXS 实现为准）：
 //   FontID → FontClass → FontHeight → TextColor → MaxLength → Layout
 //   → VariableName → InitialText（注意：VariableName 在 InitialText **之前**）
+// DefineEditText 的 HTML 标志为真时，InitialText 是 HTML 片段：Flash 只渲染文本
+// 内容，标签自身不可见。不解析就会把整段标记当成可见文字画出来 —— Spil 门户皮肤
+// 里用作占位的 <p align="center"></p> 会变成一条铺满屏幕的标签文本。
+// 这里做最小语义化：去掉标签、<br>/<p> 段落转为换行、解码常见实体。
+static std::string stripHtmlMarkup(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size();) {
+        const char c = in[i];
+        if (c == '<') {
+            const std::size_t close = in.find('>', i + 1);
+            if (close == std::string::npos) break;        // 截断的标签：丢弃剩余内容
+            std::string tag = in.substr(i + 1, close - i - 1);
+            for (char& t : tag) t = static_cast<char>(std::tolower(static_cast<unsigned char>(t)));
+            if (tag.rfind("br", 0) == 0) out.push_back('\n');
+            else if (tag.rfind("/p", 0) == 0 || tag.rfind("p", 0) == 0) out.push_back('\n');
+            i = close + 1;
+            continue;
+        }
+        if (c == '&') {
+            const std::size_t semi = in.find(';', i + 1);
+            if (semi != std::string::npos && semi - i <= 8) {
+                const std::string ent = in.substr(i + 1, semi - i - 1);
+                std::string rep;
+                if (ent == "amp") rep = "&";
+                else if (ent == "lt") rep = "<";
+                else if (ent == "gt") rep = ">";
+                else if (ent == "quot") rep = "\"";
+                else if (ent == "apos") rep = "'";
+                else if (ent == "nbsp") rep = " ";
+                else if (!ent.empty() && ent[0] == '#') {
+                    const bool hex = ent.size() > 1 && (ent[1] == 'x' || ent[1] == 'X');
+                    const unsigned long cp = std::strtoul(ent.c_str() + (hex ? 2 : 1), nullptr, hex ? 16 : 10);
+                    if (cp > 0 && cp < 0x80) rep = std::string(1, static_cast<char>(cp));
+                }
+                if (!rep.empty() || ent == "amp" || ent == "nbsp") {
+                    out += rep;
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_back(c);
+        ++i;
+    }
+    // 段落分隔产生的多余换行：去掉首尾并在连续换行中只保留一个。
+    std::size_t b = 0, e = out.size();
+    while (b < e && out[b] == '\n') ++b;
+    while (e > b && out[e - 1] == '\n') --e;
+    std::string collapsed;
+    collapsed.reserve(e - b);
+    for (std::size_t i = b; i < e; ++i) {
+        if (out[i] == '\n' && !collapsed.empty() && collapsed.back() == '\n') continue;
+        collapsed.push_back(out[i]);
+    }
+    return collapsed;
+}
+
 static std::shared_ptr<EditText> decodeEditText(ByteView& bv) {
     auto et = std::make_shared<EditText>();
     Rect rb = readRect(bv);
@@ -1317,6 +1375,7 @@ static std::shared_ptr<EditText> decodeEditText(ByteView& bv) {
     et->autoSize      = (b1 & 0x40) != 0;
     bool hasLayout    = (b1 & 0x20) != 0;
     et->border        = (b1 & 0x08) != 0;
+    et->html          = (b1 & 0x02) != 0;
     auto readStr = [&]() {
         std::string s; int c;
         while (bv.remaining() > 1 && (c = bv.readUI8()) != 0 && c != -1) s.push_back(static_cast<char>(c));
@@ -1337,7 +1396,10 @@ static std::shared_ptr<EditText> decodeEditText(ByteView& bv) {
     }
     // VariableName 在 InitialText 之前（脚本写同名变量时文本随之更新）。
     et->variableName = readStr();
-    if (hasText) et->text = readStr();
+    if (hasText) {
+        et->text = readStr();
+        if (et->html && et->text.find('<') != std::string::npos) et->text = stripHtmlMarkup(et->text);
+    }
     return et;
 }
 
