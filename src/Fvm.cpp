@@ -355,8 +355,8 @@ inline void registerFvmOps() {
         std::string name = takeRuntimeName(c, mn);
         Value obj = c.pop();
         Value r;
-        if (obj.kind == VKind::Object && obj.obj) r = c.vm.getProperty(obj.obj, name);
-        else if (obj.kind == VKind::String) r = c.vm.getProperty(c.vm.boxString(obj), name);
+                if(obj.kind==VKind::Object&&obj.obj) r = c.vm.getProperty(obj.obj, name);
+        else if(obj.kind==VKind::String) r = c.vm.getProperty(c.vm.boxString(obj), name);
         else r = Value::undefined();
         // [dease]：TweenLite 构造器把 this.ease 设为 defaultEase（vars.ease 缺失时）。
         if (std::getenv("SWF_AS_DEBUG") && name == "defaultEase" && obj.kind == VKind::Object &&
@@ -477,13 +477,13 @@ inline void registerFvmOps() {
         std::string nm = takeRuntimeName(c, mn);
         Value obj = c.pop();
         if (obj.kind == VKind::Object && obj.obj) {
-            obj.obj->props[nm] = val;
-            for (auto cc = obj.obj->cls; cc; cc = cc->superClass) {
-                bool found = false;
-                for (const auto& m : cc->instanceMembers)
-                    if (m.name == nm && (m.kind == Member::Slot || m.kind == Member::Const)) { obj.obj->slots[nm] = val; found = true; break; }
-                if (found) break;
-            }
+            // AVM2 的 initproperty 在写入前同样要走属性机制（Ruffle 也实现为
+            // set_property）：类里声明了 setter 时，构造器/初始化代码里的
+            // `this.text = originalText` 会被编译成 initproperty，若直接写
+            // props 则 setter 永不执行。spill.localisation.LocalizedTextField
+            // 正是靠 set text 把 "{key}" 占位符替换成本地化文案，绕过 setter
+            // 会让标题页按钮永远停在默认的 _text="default"。
+            c.vm.setProperty(obj.obj, nm, val);
         }
         // [active-w]：定位 GS 构造器中 this.active 的写入值与对象身份。
         if (std::getenv("SWF_AS_DEBUG") && nm == "active" &&
@@ -882,6 +882,18 @@ inline void registerFvmOps() {
         if(found.isUndefined() && c.thisObj) {
             Value tv = c.vm.getProperty(c.thisObj, name);
             if(!tv.isUndefined()) found = tv;
+        }
+        // 时间轴自动命名的子实例（__idNN_）在符号构造器里可能尚未被放置：
+        // Flash 的编译剪辑把组件参数初始化代码（__setProp___idNN__）直接放在
+        // 构造器里，它写入 __idNN_.text 等属性。本引擎构造时间轴子实例时先执行
+        // 构造器、再建首帧显示列表，访问因此落空。首次找不到时先把当前帧的
+        // 放置列表建起来再重试（只针对 __idNN_ 这种时间轴自动名，避免在普通
+        // getlex 路径上提前构建显示树）。
+        if (found.isUndefined() && c.thisObj && c.thisObj->display &&
+            !c.thisObj->display->timelineBuilt && name.rfind("__id", 0) == 0) {
+            c.vm.ensureFirstFrameBuilt(c.thisObj->display);
+            Value tv = c.vm.getProperty(c.thisObj, name);
+            if (!tv.isUndefined()) found = tv;
         }
 
         // 同名变量在作用域链里可能有多个持有者，findproperty 与 getlex 各取各的就会
@@ -3816,6 +3828,38 @@ Value Vm::callMethod(std::shared_ptr<Object> obj, const std::string& name, const
     return Value::undefined();
 }
 
+// AVM2 的 RegExp 允许裸 { }（Spil 的本地化占位符正则就是 "{([^{}]*)}"），
+// MSVC 的 std::regex(ECMAScript) 却把它们当成量词起始并抛 error_badrepeat，
+// 整条 replace 直接退回原文 —— 标题按钮因此显示 "{START}" 而不是 "START"。
+// 把不属于 {n}/{n,}/{n,m} 量词的 { } 转义，其余保持原样。
+static std::string asRegexPatternCompat(const std::string& pat) {
+    std::string out;
+    out.reserve(pat.size() + 8);
+    auto isDigit = [](char ch) { return ch >= '0' && ch <= '9'; };
+    for (std::size_t i = 0; i < pat.size(); ++i) {
+        const char ch = pat[i];
+        if (ch == '\\' && i + 1 < pat.size()) { out += ch; out += pat[++i]; continue; }
+        if (ch == '{') {
+            std::size_t j = i + 1;
+            std::size_t n1 = 0;
+            while (j < pat.size() && isDigit(pat[j])) { ++j; ++n1; }
+            bool quant = false;
+            if (n1 > 0 && j < pat.size() && pat[j] == '}') { quant = true; ++j; }
+            else if (n1 > 0 && j < pat.size() && pat[j] == ',') {
+                ++j;
+                while (j < pat.size() && isDigit(pat[j])) ++j;
+                if (j < pat.size() && pat[j] == '}') { quant = true; ++j; }
+            }
+            if (quant) { out.append(pat, i, j - i); i = j - 1; }
+            else out += "\\{";
+            continue;
+        }
+        if (ch == '}') { out += "\\}"; continue; }
+        out += ch;
+    }
+    return out;
+}
+
 // RegExp 的 test() 后端：AS3 的正则语法与 ECMAScript 基本一致，直接交给 std::regex。
 // global 模式下按 lastIndex 继续搜索并在成功后推进（空匹配也至少推进一位）。
 static bool asRegExpSearch(const std::shared_ptr<Object>& self, const std::string& input,
@@ -3832,7 +3876,7 @@ static bool asRegExpSearch(const std::shared_ptr<Object>& self, const std::strin
     // 说明：MSVC 的 std::regex_constants 没有 C++17 的 multiline 标志，
     // 多行模式暂不参与匹配（属性仍保留，供 AS 侧读取）。
     std::regex re;
-    try { re = std::regex(pat, opt); } catch (const std::regex_error&) { return false; }
+    try { re = std::regex(asRegexPatternCompat(pat), opt); } catch (const std::regex_error&) { return false; }
     const bool global = flag("global");
     size_t start = 0;
     if (global) {
@@ -4137,17 +4181,95 @@ void Vm::registerNativeClasses() {
         // int(e.target.name.replace('a','')) 取物品序号，replace 不存在时表达式
         // 得 undefined → gotoAndStop(0) 把 LV 部件重置回底帧，点击任何装饰都
         // 表现为「没反应」。AS3 语义：pattern 为字符串时只替换第一处。
+        // AS3 的 String.replace 还接受 RegExp + 替换函数。spill.localisation 的
+        // LocalizedTextField 就用 text.replace(new RegExp("{([^{}]*)","g"), replaceFn)
+        // 把 "{key}" 换成语言包文案；此前只按普通子串处理，RegExp 的 toString()
+        // （"/{...}/g"）永远匹配不到，占位符原样保留。
         Member rp; rp.kind = Member::Method; rp.name = "replace";
-        rp.native = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+        rp.native = [this](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
             auto p = self->props.find("$str");
             std::string s = (p != self->props.end()) ? p->second.s : std::string();
             if (a.size() < 2) return Value::str(s);
+            // 替换串里的 $&、$1..$9、$$ 展开（AS3 与 JS 一致）。
+            auto expandRep = [](const std::string& rep, const std::smatch& m) {
+                std::string r;
+                for (std::size_t i = 0; i < rep.size(); ++i) {
+                    if (rep[i] == '$' && i + 1 < rep.size()) {
+                        const char n = rep[i + 1];
+                        if (n == '&') { r += m.str(0); ++i; continue; }
+                        if (n == '$') { r += '$'; ++i; continue; }
+                        if (n >= '0' && n <= '9') {
+                            const std::size_t g = static_cast<std::size_t>(n - '0');
+                            if (g < m.size() && m[g].matched) r += m[g].str();
+                            ++i; continue;
+                        }
+                    }
+                    r += rep[i];
+                }
+                return r;
+            };
+            auto isFn = [](const Value& v) {
+                return v.kind == VKind::Object && v.obj &&
+                       (v.obj->props.count("$method") || v.obj->props.count("$native"));
+            };
+            if (a[0].kind == VKind::Object && a[0].obj) {
+                auto reo = a[0].obj;
+                auto pi = reo->props.find("$pattern");
+                if (pi != reo->props.end()) {
+                    std::regex_constants::syntax_option_type opt = std::regex_constants::ECMAScript;
+                    auto ic = reo->props.find("ignoreCase");
+                    if (ic != reo->props.end() && ic->second.toBool())
+                        opt |= std::regex_constants::icase;
+                    auto gl = reo->props.find("global");
+                    const bool global = gl != reo->props.end() && gl->second.toBool();
+                    std::regex re;
+                    try { re = std::regex(asRegexPatternCompat(pi->second.toString()), opt); }
+                    catch (const std::regex_error&) { return Value::str(s); }
+                    std::string out;
+                    std::size_t last = 0, search = 0;
+                    std::smatch m;
+                    while (search <= s.size() &&
+                           std::regex_search(s.cbegin() + static_cast<std::ptrdiff_t>(search), s.cend(), m, re)) {
+                        const std::size_t pos = search + static_cast<std::size_t>(m.position(0));
+                        out.append(s, last, pos - last);
+                        std::string rep;
+                        if (isFn(a[1])) {
+                            std::vector<Value> args;
+                            args.push_back(Value::str(m.str(0)));
+                            for (std::size_t g = 1; g < m.size(); ++g)
+                                args.push_back(m[g].matched ? Value::str(m[g].str()) : Value::undefined());
+                            args.push_back(Value::intg(static_cast<int32_t>(pos)));
+                            args.push_back(Value::str(s));
+                            rep = invokeValue(a[1], args, nullptr).toString();
+                        } else {
+                            rep = expandRep(a[1].toString(), m);
+                        }
+                        out += rep;
+                        const std::size_t len = m.length(0);
+                        last = pos + len;
+                        if (!global) break;
+                        if (len == 0) {
+                            if (last < s.size()) { out.push_back(s[last]); ++last; }
+                        }
+                        search = last;
+                    }
+                    out.append(s, last, std::string::npos);
+                    return Value::str(out);
+                }
+            }
             std::string pat = a[0].toString();
             if (pat.empty()) return Value::str(s);
-            std::string rep = a[1].toString();
             auto pos = s.find(pat);
             if (pos == std::string::npos) return Value::str(s);
-            return Value::str(s.substr(0, pos) + rep + s.substr(pos + pat.size()));
+            std::string rep = a[1].toString();
+            // 非 RegExp 时 $& 仍展开为匹配串。
+            std::string expanded;
+            for (std::size_t i = 0; i < rep.size(); ++i) {
+                if (rep[i] == '$' && i + 1 < rep.size() && rep[i + 1] == '&') { expanded += pat; ++i; }
+                else if (rep[i] == '$' && i + 1 < rep.size() && rep[i + 1] == '$') { expanded += '$'; ++i; }
+                else expanded += rep[i];
+            }
+            return Value::str(s.substr(0, pos) + expanded + s.substr(pos + pat.size()));
         };
         c->classDef->instanceMembers.push_back(rp);
         Member up; up.kind = Member::Method; up.name = "toUpperCase";
@@ -5219,12 +5341,37 @@ void Vm::registerNativeClasses() {
                         out->props[std::to_string(k)] = found[k];
                     out->props["$length"] = Value::intg(static_cast<int32_t>(found.size()));
                     return Value::object(out); });
-                addMethod(cd, "children", [isList](std::shared_ptr<Object> self,
-                                                   const std::vector<Value>&) -> Value {
+                // E4X 的 children() 返回所有子节点，元素节点之外还包括文本节点。
+                // Spil 的语言表就是靠 `lang.children()[0].toString()` 取文本：
+                // `<en_us>START</en_us>` 的 children() 必须有一项，否则长度 0、
+                // 每个语言都写成空串，界面就只剩占位符 {START}。
+                addMethod(cd, "children", [isList, this](std::shared_ptr<Object> self,
+                                                         const std::vector<Value>&) -> Value {
                     if (isList) return Value::object(self);
                     if (!self) return Value::undefined();
                     auto it = self->props.find("$xmlChildren");
-                    return it == self->props.end() ? Value::undefined() : it->second; });
+                    auto tx = self->props.find("$xmlText");
+                    const std::string txt = tx == self->props.end() ? std::string()
+                                                                    : tx->second.toString();
+                    if (txt.empty()) return it == self->props.end() ? Value::undefined() : it->second;
+                    auto out = newObject(ObjKind::Array, "XMLList");
+                    int n = 0;
+                    auto tn = newObject(ObjKind::XML, "XML");
+                    tn->props["$xmlName"] = Value::str("");
+                    tn->props["$xmlText"] = Value::str(txt);
+                    tn->props["$xmlRaw"] = Value::str(txt);
+                    tn->props["$xmlTextNode"] = Value::boolean(true);
+                    out->props[std::to_string(n++)] = Value::object(tn);
+                    if (it != self->props.end() && it->second.obj) {
+                        auto lp = it->second.obj->props.find("$length");
+                        const int cn = lp == it->second.obj->props.end() ? 0 : lp->second.toInt();
+                        for (int i = 0; i < cn; ++i) {
+                            auto cv = it->second.obj->props.find(std::to_string(i));
+                            if (cv != it->second.obj->props.end()) out->props[std::to_string(n++)] = cv->second;
+                        }
+                    }
+                    out->props["$length"] = Value::intg(n);
+                    return Value::object(out); });
                 addMethod(cd, "elements", [isList](std::shared_ptr<Object> self,
                                                    const std::vector<Value>&) -> Value {
                     if (isList) return Value::object(self);
@@ -5261,8 +5408,9 @@ void Vm::registerNativeClasses() {
                     if (!self) return Value::undefined();
                     auto it = self->props.find("$xmlText");
                     return it == self->props.end() ? Value::str("") : it->second; });
-                addMethod(cd, "nodeKind", [](std::shared_ptr<Object>,
+                addMethod(cd, "nodeKind", [](std::shared_ptr<Object> self,
                                              const std::vector<Value>&) -> Value {
+                    if (self && self->props.count("$xmlTextNode")) return Value::str("text");
                     return Value::str("element"); });
                 addMethod(cd, "hasSimpleContent", [](std::shared_ptr<Object> self,
                                                      const std::vector<Value>&) -> Value {
@@ -7511,6 +7659,10 @@ void Vm::run() {
     reportFvmUnknownOps("run");
 }
 
+void Vm::ensureFirstFrameBuilt(const std::shared_ptr<DisplayObject>& d) {
+    if (d && !d->timelineBuilt) applyTimelineFrame(d, d->currentFrame);
+}
+
 // 推进一个显示对象及其子对象的时间轴（动画驱动）。
 void Vm::advanceTimeline(const std::shared_ptr<DisplayObject>& d) {
     if (!d) return;
@@ -7571,7 +7723,13 @@ void Vm::advanceTimeline(const std::shared_ptr<DisplayObject>& d) {
                     (d->currentFrame == 0 && d->lastScriptFrame < 0 &&
                      d->characterId && d->frameScripts.count(0));
                 if (holdFirst) {
-                    // 保持第 0 帧，脚本由本帧稍后的 runFrameScripts 执行
+                    // 保持第 0 帧，脚本由本帧稍后的 runFrameScripts 执行。
+                    // 但首帧的放置列表必须先建好：Flash 的帧脚本是"帧内容就位后"
+                    // 才执行的，组件参数初始化代码（如 swf3 按钮里的
+                    // __id29_.text = "{START}"）依赖同帧的具名子实例；若此时
+                    // timelineBuilt 仍为 false，getlex __idNN_ 全是 undefined，
+                    // 标题页标签就永远停在 LocalizedTextField 的默认值上。
+                    if (!d->timelineBuilt) applyTimelineFrame(d, d->currentFrame);
                 } else {
                     ++d->currentFrame;
                     if (d->currentFrame >= total) d->currentFrame = 0;   // 循环播放
@@ -8317,6 +8475,38 @@ Value Vm::exec(const abc::MethodBody& body, const std::vector<Value>& args,
         locals[0] = thisObj ? Value::object(thisObj) : Value::undefined();
     }
     for (size_t i = 0; i < args.size() && i + 1 < locals.size(); ++i) locals[i + 1] = args[i];
+    // AVM2 rest 参数（...rest）：method_info.flags 的 NEED_REST(0x04) 表示最后一个形参
+    // 是 rest，调用时它拿到的是「超出具名参数的所有实参」组成的数组。
+    // Spil 的语言替换函数签名是 function(...args)，用 args[1] 取正则捕获组；之前把实参
+    // 直接摊进 locals，args[0] 成了匹配串，args[1] 变成字符串第二个字符，getString 查不到
+    // 键，标题按钮便一直停在占位符 {START} / {HOW_TO_PLAY}。
+    if (body.methodIndex < abc_.methods.size()) {
+        const auto& rmi = abc_.methods[body.methodIndex];
+        const bool needRest = (rmi.flags & 0x04) != 0;
+        const bool needArgs = (rmi.flags & 0x01) != 0;
+        if (needRest) {
+            const size_t named = rmi.param_count > 0 ? rmi.param_count - 1 : 0;
+            auto restArr = newObject(ObjKind::Array, "Array");
+            size_t n = 0;
+            for (size_t i = named; i < args.size(); ++i) {
+                restArr->props[std::to_string(n)] = args[i];
+                ++n;
+            }
+            restArr->props["$length"] = Value::intg(static_cast<int32_t>(n));
+            const size_t li = named + 1;
+            if (li < locals.size()) locals[li] = Value::object(restArr);
+        } else if (needArgs) {
+            // `arguments` 占 local1，具名形参顺延到 local2..；局部变量索引已由编译器
+            // 按这个布局分配，所以只需在这里覆盖 1..args.size()+1。
+            auto argArr = newObject(ObjKind::Array, "Array");
+            for (size_t i = 0; i < args.size(); ++i)
+                argArr->props[std::to_string(i)] = args[i];
+            argArr->props["$length"] = Value::intg(static_cast<int32_t>(args.size()));
+            if (locals.size() > 1) locals[1] = Value::object(argArr);
+            for (size_t i = 0; i < args.size() && i + 2 < locals.size(); ++i)
+                locals[i + 2] = args[i];
+        }
+    }
     // AVM2 可选参数默认值：实参不足时，用 method_info 的 option_detail 填充末尾参数。
     if (body.methodIndex < abc_.methods.size()) {
         const auto& mi = abc_.methods[body.methodIndex];

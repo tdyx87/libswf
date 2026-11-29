@@ -333,6 +333,9 @@ public:
     std::shared_ptr<std::vector<std::uint8_t>> domainMemoryData() const {
         return domainMemoryData_;
     }
+    // 供 opcode 处理器使用：首帧显示列表尚未建立时先建好。编译剪辑的组件参数
+    // 初始化代码写在构造器里，需要同帧的自动命名子实例（__idNN_）已存在。
+    void ensureFirstFrameBuilt(const std::shared_ptr<DisplayObject>& d);
 
 private:
     std::shared_ptr<std::vector<std::uint8_t>> domainMemoryData_;

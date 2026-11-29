@@ -1356,3 +1356,48 @@ preloader 容器/计算门户时长）、修正自相矛盾的头部注释。**�
   step 140 命中 `btnPlay`（click listeners=1）→ step 145/159 三选一关卡页。
   与模拟时代 `--click 310:... / 390:...` 相比只是帧号提前（不再有 336 帧人为停留），
   链路本身完好。
+
+---
+
+## FIX-2026-030：swf3 标题屏两个白框一直显示 `DEFAULT` / `{START}`（Spil 本地化文本不生效）
+
+- **日期**：2026-11-29
+- **状态**：已修复，已验证（25/25 测试通过；`--play-game 131` 截图白框显示 `START` / `HOW TO PLAY`）
+- **严重度**：中（文本全链路失效，界面显示占位符）
+
+### 现象
+`swf3.swf`（Ambulance Madness）标题屏“开始 / 玩法”按钮内的两个白色输入框
+从 `DEFAULT` 变成占位符 `{START}` / `{HOW_TO_PLAY}`，始终拿不到语言包文案。
+
+### 根因（一条链路上的五个问题，缺一不可）
+1. `initproperty`（0x68）直接写 `props`，绕过了组件 trait 的 setter，
+   `LocalizedTextField.text` 的 setter 根本没执行。
+2. `String.replace` 只按普通子串替换，不支持 `RegExp` + 替换函数，
+   `text.replace(/{([^{}]*)}/g, SpilGame.replaceFn)` 直接返回原文。
+3. 语言包正则写法是 `{([^{}]*)}`（裸 `{`），AVM2 接受，MSVC `std::regex`
+   抛 `error_badrepeat`，`replace` 退回原文。
+4. 替换函数 `function(...args)` 用 `arguments[1]` 取捕获组；VM 没实现
+   method_info 的 `NEED_ARGUMENTS`（0x01）/`NEED_REST`（0x04），
+   实参被直接摊进 locals，`args[0]` 成了整段匹配、`args[1]` 成了第二个字符。
+5. 语言表由 `lang.children()[0].toString()` 填充；E4X 的 `children()` 必须
+   返回**文本节点**，此前只返回元素子节点，长度恒为 0，16 种语言全被写成空串。
+
+### 修复落点（`src/Fvm.cpp`）
+- `initproperty` → `c.vm.setProperty(obj.obj, nm, val)`，走 setter。
+- `String.replace`：支持 `RegExp`（`global`/`ignoreCase`）、替换函数、
+  `$&`/`$1..$9`/`$$`；替换函数按 AVM2 传入 `(match, ...groups, index, string)`。
+- 新增 `asRegexPatternCompat()`：把不属于 `{n}`/`{n,}`/`{n,m}` 量词的
+  `{`/`}` 转义后再交给 `std::regex`（`RegExp.test/exec` 同用）。
+- `Vm::exec` 入口按 `flags` 建立 `arguments`（占 local1，具名形参顺延）
+  与 `rest` 数组。
+- `XmlNode`/`XML.children()`：文本内容作为文本节点返回（`nodeKind()=="text"`），
+  `elements()` 保持只返回元素。
+- 顺带修复：`getlex __idNN_` 在构造器早于首帧显示列表时先建首帧再重查
+  （`ensureFirstFrameBuilt`），组件参数初始化不再落空。
+
+### 回归验证
+- `ctest -C Release --output-on-failure`：25/25 通过。
+- `swfparser swf3.swf --play-game 131 <out>`，`p_0129.png` 白框为
+  `START` / `HOW TO PLAY`；运行时后续文本（`TIME:`、`TREATMENTS NEEDED` 等）
+  同样正确本地化。
+- `swf4.swf` / `swf5.swf` 6 帧冒烟无崩溃。
