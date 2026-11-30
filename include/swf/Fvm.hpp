@@ -185,6 +185,7 @@ struct DisplayObject {
     std::uint16_t clipDepth = 0;   // PlaceObject 的裁剪深度；>0 表示自身是遮罩层（不绘制）
     float ratio = 0.0f;            // PlaceObject 的 Morph 插值比例（0..1）
     bool timelineBuilt = false;    // children 是否由时间轴帧内容构建（渲染时不再重复绘制整段精灵）
+    bool timelineBuilding = false; // 正在构建帧内容（防止属性访问触发重入构建）
     // 脚本/时间轴变换优先级：脚本写过几何属性后，静止的 PlaceObject 记录
     // 不再每帧覆盖它；只有时间轴变换本身发生变化时才由时间轴重新接管。
     bool scriptTransform = false;
@@ -289,6 +290,9 @@ public:
     double mouseY() const { return mouseY_; }
 
     std::vector<std::shared_ptr<DisplayObject>> stage;
+    // 时间轴实例化 SymbolClass 类时先准备好显示对象：Flash 中构造函数运行时
+    // 子实例（this.leftBt 等）已经存在。
+    std::shared_ptr<DisplayObject> pendingDisplay_;
 
     // ---- 属性访问（含类成员链、getter/setter）----
     Value getProperty(std::shared_ptr<Object> obj, const std::string& name);

@@ -2523,7 +2523,10 @@ std::shared_ptr<Object> Vm::newObject(ObjKind kind, const std::string& cls) {
         kind == ObjKind::InteractiveObject || kind == ObjKind::Sprite || kind == ObjKind::MovieClip ||
         kind == ObjKind::Stage || kind == ObjKind::TextField || kind == ObjKind::Bitmap ||
         kind == ObjKind::Shape || kind == ObjKind::Loader) {
-        auto d = std::make_shared<DisplayObject>();
+        // 时间轴实例化 SymbolClass 类时预先准备好的显示对象（含 characterId），
+        // 这样构造函数一进来就能看到自己的时间轴子实例。
+        auto d = pendingDisplay_ ? pendingDisplay_ : std::make_shared<DisplayObject>();
+        pendingDisplay_.reset();
         d->kind = kind;
         d->owner = o;
         o->display = d;
@@ -2576,6 +2579,18 @@ Value Vm::constructObject(const Value& cls, const std::vector<Value>& cargs) {
     }
     auto inst = newObject(ok, cname);
     inst->cls = cd;
+    // SymbolClass 关联的精灵类：脚本 `new dayMc()` 得到的实例同样带
+    // 符号的 characterId，才能建出该符号的时间轴内容（否则
+    // day.txt 之类子实例永远是 undefined）。
+    if (inst->display && inst->display->characterId == 0 && !cname.empty()) {
+        for (const auto& kv : classByCid_) {
+            const std::string& cn = kv.second;
+            const bool same = cn == cname ||
+                              (cn.size() > cname.size() && cn.compare(cn.size() - cname.size(), cname.size(), cname) == 0 &&
+                               cn[cn.size() - cname.size() - 1] == '.');
+            if (same) { inst->display->characterId = kv.first; break; }
+        }
+    }
     // 实例 slot 与按名属性统一存储：编译期 this.field 用 setslot(按 id)，跨类访问用
     // getproperty(按名)。构造时建立 slotId→名字 映射并初始化 slots[name]，
     // 使两种读写路径落在同一存储上（否则如 gameProgressBar 写入后按名读恒为 undefined）。
@@ -2816,6 +2831,10 @@ Value Vm::getPropertyImpl(std::shared_ptr<Object> obj, const std::string& name) 
     //      只有一个 AS3 实例。否则帧脚本对 clip["gensui"] 注册的监听会在事件派发时
     //      落到另一个包装对象上而丢失（道具拖拽链失效）。
     if (obj->display) {
+        // 具名子实例按需补建首帧：构造函数在 Flash 里能直接拿到 this.xxx，
+        // 本引擎若尚未建帧就会得到 undefined（日历 dateMc、答题卡的 leftBt 监听器）。
+        if (obj->display->characterId != 0 && !obj->display->timelineBuilt)
+            ensureFirstFrameBuilt(obj->display);
         for (auto& c : obj->display->children) {
             if (!c || c->name != name) continue;
             return Value::object(objectForDisplay(c));
@@ -6316,6 +6335,10 @@ void Vm::registerFlashApi() {
         Member gcn; gcn.kind = Member::Method; gcn.name = "getChildByName";
         gcn.native = [this](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
             if (!self || !self->display || a.empty()) return Value::nullv();
+            // 与 property 路径一致：时间轴子实例在其构造函数运行前
+            // 就已存在，本引擎未建帧时这里先补建首帧。
+            if (self->display->characterId != 0 && !self->display->timelineBuilt)
+                ensureFirstFrameBuilt(self->display);
             std::string n = a[0].toString();
             for (auto& c : self->display->children) {
                 if (c && c->name == n) return Value::object(objectForDisplay(c));
@@ -7282,6 +7305,14 @@ static std::string timelineTransformStamp(const DisplayItem& di) {
 // AS3 代码 addChild 创建的子树（depth < 0）保持不动、放在时间轴内容之后。
 void Vm::applyTimelineFrame(const std::shared_ptr<DisplayObject>& d, int frameIndex) {
     if (!d) return;
+    // 防重入：建帧会实例化子对象并执行它们的构造函数，构造函数访问
+    // this.xxx 时会反过来触发同一对象按需建帧。
+    if (d->timelineBuilding) return;
+    struct BuildGuard {
+        const std::shared_ptr<DisplayObject>& d;
+        ~BuildGuard() { d->timelineBuilding = false; }
+    } buildGuard{d};
+    d->timelineBuilding = true;
     const std::vector<Frame>* frames = nullptr;
     if (d->characterId == 0) {
         frames = &movie_.frames;
@@ -7357,7 +7388,16 @@ void Vm::applyTimelineFrame(const std::shared_ptr<DisplayObject>& d, int frameIn
                 }
                 if (git != globals_->props.end() && git->second.kind == VKind::Object &&
                     git->second.obj && git->second.obj->instanceIndex >= 0) {
+                    // Flash 语义：时间轴实例化带 SymbolClass 的精灵时，显示对象及其
+                    // 首帧子实例在构造函数运行前就已经存在（构造函数里
+                    // this.leftBt / this.dateMc 立即可用）。此前是构造完才设
+                    // characterId，构造期这些属性全是 undefined，事件监听器丢失。
+                    auto pre = std::make_shared<DisplayObject>();
+                    pre->kind = ObjKind::MovieClip;
+                    pre->characterId = di.characterId;
+                    pendingDisplay_ = pre;
                     auto v = constructObject(git->second, {});
+                    pendingDisplay_.reset();
                     if (v.kind == VKind::Object) obj = v.obj;
                 }
             }
@@ -8446,6 +8486,11 @@ void Vm::mouseUp(double x, double y) {
             return false;
         };
         auto up = chain.empty() ? nullptr : chain.back();
+        if (std::getenv("SWF_CLICK_DBG")) {
+            std::fprintf(stderr, "[click] (%0.1f,%0.1f) chain=%zu:", x, y, chain.size());
+            for (auto& d : chain) std::fprintf(stderr, " %s/%u", d->name.empty() ? "-" : d->name.c_str(), d->characterId);
+            std::fprintf(stderr, "\n");
+        }
         if (mouseDownTarget_ && up &&
             (mouseDownTarget_ == up || isAncestor(mouseDownTarget_, up) ||
              isAncestor(up, mouseDownTarget_)))

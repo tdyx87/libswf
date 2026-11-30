@@ -1477,3 +1477,50 @@ Flash 里 knockout 表示本体像素不参与合成、只留滤镜结果，因�
 - 诊断增强（不影响行为）：`Error` 类构造函数保存 `message`/`name`/`errorID`，
   `SWF_EXC_DBG` 的未捕获异常日志因此能打印真实错误文本；`SWF_AS_DUMP_TREE` 的树
   增加 `a=`（alpha）与 `clip=`（clipDepth）；`[callvoid-null]` 增加方法体索引与 pc。
+
+## FIX-2026-033：swf5 答题卡片点不动（永远停在 1/10）——构造函数期看不到时间轴子实例
+
+### 问题
+点开 swf5 的测试后，`Question: 1/10` 的两张卡片可看但点不动：点击后卡片只出现
+选中框，题目不再前进；配合 FIX-2026-032 之前的现象是"全黑卡片"。
+
+### 根因
+时间轴实例化带 `SymbolClass` 的精灵时，本引擎的次序是：
+1. 执行 AS3 构造函数；
+2. 之后才设 `characterId`、构建第 1 帧内容。
+
+Flash 的次序相反——子实例在构造函数运行前就已存在。于是 `questionMc` 构造函数里的
+`this.leftBt.addEventListener(MouseEvent.CLICK, …)` 拿到 `undefined` 被静默丢弃，
+点击链虽然能命中 `leftBt`，但没有任何监听器响应。同一原因也解释了菜单日历
+`this.dateMc/this.dayTxt` 取到 undefined。
+
+另外 `new dayMc()` 这类由脚本创建的 SymbolClass 实例完全没有 `characterId`，
+其时间轴子实例永远不存在（`day.animal.stop()` 因此落在 undefined 上）。
+
+### 修复落点
+- `include/swf/Fvm.hpp`：新增 `pendingDisplay_`（构造前预备的显示对象）与
+  `DisplayObject::timelineBuilding`（建帧防重入）。
+- `src/Fvm.cpp`
+  - `newObject()`：显示类优先消费 `pendingDisplay_`；
+  - `constructObject()`：SymbolClass 关联的类在 `new` 时补上符号的 `characterId`；
+  - `applyTimelineFrame()`：加防重入（建帧会实例化子对象并执行其构造函数，
+    构造函数访问 `this.xxx` 可能反过来触发同一对象建帧）；
+  - `applyTimelineFrame()` 的 SymbolClass 分支：构造前准备好带 `characterId`
+    的显示对象；
+  - `getPropertyImpl()` / `getChildByName()`：具名子实例按需补建首帧
+    （`characterId != 0 && !timelineBuilt`），构造期与首次访问都能拿到。
+
+### 回归验证
+- `ctest -C Release --output-on-failure`：25/25 通过。
+- swf5 完整一局（`--play-game 1200`，每 80 帧点亮左卡片）：`Question: 1/10` →
+  `10/10` 逐题前进，每题的宝丽来照片都是对应题目图片（雨伞/雨中跑步、爬树/海滩、
+  小提琴/架子鼓、冰淇淋/汉堡、松鼠/老鹰、水果/棒棒糖…），无黑块、无灰蒙；
+  答完进入结果页 `You are a Lovely Lamb!`，`TRY AGAIN` / `SEND TO FRIENDS` /
+  `More games` 与庆祝动画正常。
+- swf3 `--play-game 130` 标题屏、swf4 渲染均无变化。
+
+### 仍未解决
+- 菜单日历仍只显示 `Mon` / `Jan`，没有日期数字：`binding.Canlendar` 构造函数里
+  `container.addChildAt(day, 0)` 的 `container` 在这一刻读到 null（脚本随后确实给
+  它赋了 MovieClip），日期格子被丢弃；结果页日历的星期也不对。属于构造时序 +
+  `getlex` 读取顺序问题，需单独排查。
