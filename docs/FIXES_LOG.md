@@ -1440,3 +1440,40 @@ Border，没有读 HTML 位，于是把整段标记当普通文本交给文本�
   `English (US)`、`© www.spilgames.com`）全部保留。
 - `swf3.swf --play-game 130`：标题屏仍为 `START` / `HOW TO PLAY`（无回归）；
   `swf4.swf` 渲染正常。
+
+## FIX-2026-032：swf5 答题界面的两张题目图片被灰色底板盖成黑块
+
+### 问题
+切进 swf5 的 `Which party animal are you today?` 测试后，`Question: 1/10` 下方两张
+宝丽来相框里全是深灰（#333）方块，看不到任何题目图片。
+
+### 根因
+相框里的照片精灵本身没问题（`--render-char 1929:0` 能单独画出完整插画）。盖住它的是
+`questionMc` 里 depth=228/230 的 `leftBt`/`rightBt`：它们是只含一个 5060x5160 twips
+纯色 `#333` 矩形的精灵，作为点击热区使用，并且 `PlaceObject3` 上带了
+**knockout 辉光滤镜**（GlowFilter，inner+knockout，blur≈0.02px、strength 0.6）。
+
+Flash 里 knockout 表示本体像素不参与合成、只留滤镜结果，因此这块底板在 Flash 中完全
+不可见（用 Ruffle 对照确认：原版 SWF 的答题界面只有照片，没有灰板；把该 PlaceObject3
+的 filter 位清掉后 Ruffle 立刻把这块板画了出来）。而本引擎的 `applyFilters()`：
+
+1. 无论是否存在 knockout，最后都会 `compositeOverRect(s...)` 把本体合回去；
+2. 把 inner 内发光当成「整张本体 alpha 的模糊阴影」铺满整块区域。
+
+于是灰板被完整画出来，正压在照片上。
+
+### 修复落点（`src/Render.cpp`）
+- `applyFilters()` 末尾：任一辉光/投影/斜角/渐变滤镜带 `knockout` 时不再合成本体
+  （只保留滤镜合成结果）。
+- inner 内发光改成 `max(0, 本体 alpha − 模糊后 alpha)`，只亮边缘内侧，并合进对象层
+  （合成进 `buf` 会被随后合成的本体盖住）；这类对象跳过滤镜子树缓存，避免缓存
+  重放时丢掉那圈边缘。
+
+### 回归验证
+- `ctest -C Release --output-on-failure`：25/25 通过。
+- swf5 `--play-game 260 --click 30:470:150 --click 150:185:390`：`Question: 1/10`
+  下两张照片（小提琴 / 架子鼓）完整显示，相框、胶带、页眉、`More games` 均正常。
+- swf3 `--play-game 130`：标题屏仍为 `START` / `HOW TO PLAY`；swf4 渲染无变化。
+- 诊断增强（不影响行为）：`Error` 类构造函数保存 `message`/`name`/`errorID`，
+  `SWF_EXC_DBG` 的未捕获异常日志因此能打印真实错误文本；`SWF_AS_DUMP_TREE` 的树
+  增加 `a=`（alpha）与 `clip=`（clipDepth）；`[callvoid-null]` 增加方法体索引与 pc。

@@ -2950,6 +2950,10 @@ static void applyFilters(const std::vector<Filter>& filters, std::vector<std::ui
                          std::uint8_t* buf, int W, int H, std::size_t npix,
                          int* outRowY0, int* outRowY1,
                          std::vector<filtercache::Composite>* capture) {
+    // 内发光要画进对象层（合成顺序无法用平面合成操作序列记录），这类对象不走路
+    // 径缓存，避免命中缓存时丢掉边缘那一圈。
+    for (const auto& f : filters)
+        if (f.inner) { capture = nullptr; break; }
     if (filters.empty()) {
         compositeOver(layer.data(), buf, npix);
         if (capture) {   // 无滤镜的调用方（嵌套/静态路径）同样可缓存：整层即输入
@@ -3109,12 +3113,26 @@ static void applyFilters(const std::vector<Filter>& filters, std::vector<std::ui
                 glow.assign(snpix * 4, 0);
                 buildShadow(s.data(), glow.data(), sw, sh, f.color, offx, offy, str);
                 blurBuffer(glow.data(), sw, sh, bs.sx, bs.sy, bs.quality);
-                compositeOverRect(glow.data(), buf, W, x0, y0, sw, sh);   // 阴影衬底先合成（在对象之后）
-                if (capture) {
-                    filtercache::Composite c;
-                    c.op = 0; c.x0 = x0; c.y0 = y0; c.sw = sw; c.sh = sh;
-                    c.pix.assign(glow.begin(), glow.end());
-                    capture->push_back(std::move(c));
+                if (f.inner) {
+                    // 内发光：只有「本体 alpha − 模糊后 alpha」的边缘内侧会亮，本体内部不受影响。
+                    // 之前把整张本体 alpha 当阴影铺满，等于给对象盖了一层实心色
+                    // （swf5 答题卡底板的 knockout 内发光被画成了一块深灰板）。
+                    for (std::size_t i = 0; i < snpix; ++i) {
+                        int v = static_cast<int>(s[i * 4 + 3]) - static_cast<int>(glow[i * 4 + 3]);
+                        if (v < 0) v = 0;
+                        v = static_cast<int>(v * str);
+                        glow[i * 4 + 3] = static_cast<std::uint8_t>(v > 255 ? 255 : v);
+                    }
+                    // 内发光在对象内部，必须画进对象层，否则最后合成本体时被盖住
+                    compositeOverRect(glow.data(), s.data(), sw, 0, 0, sw, sh);
+                } else {
+                    compositeOverRect(glow.data(), buf, W, x0, y0, sw, sh);   // 外阴影衬底先合成（在对象之后）
+                    if (capture) {
+                        filtercache::Composite c;
+                        c.op = 0; c.x0 = x0; c.y0 = y0; c.sw = sw; c.sh = sh;
+                        c.pix.assign(glow.begin(), glow.end());
+                        capture->push_back(std::move(c));
+                    }
                 }
             }
         } else if (f.kind == FilterKind::ColorMatrix) {
@@ -3174,12 +3192,26 @@ static void applyFilters(const std::vector<Filter>& filters, std::vector<std::ui
             }
         }
     }
-    compositeOverRect(s.data(), buf, W, x0, y0, sw, sh);   // 对象本体最后合成
-    if (capture) {
-        filtercache::Composite c;
-        c.op = 0; c.x0 = x0; c.y0 = y0; c.sw = sw; c.sh = sh;
-        c.pix.assign(s.begin(), s.end());
-        capture->push_back(std::move(c));
+    // 挖空（knockout）：Flash 中本体像素不参与合成，只留滤镜结果。辉光/斜角/投影的
+    // knockout 都是这个语义；此前一律把本体合回去，导致晕染层被一块实心色盖住
+    // （swf5 答题卡片的灰色点击底板就是一例：它带 knockout 辉光，Flash 里完全不可见）。
+    bool knockout = false;
+    for (const auto& f : filters) {
+        if ((f.kind == FilterKind::Glow || f.kind == FilterKind::DropShadow ||
+             f.kind == FilterKind::Bevel || f.kind == FilterKind::GradientGlow ||
+             f.kind == FilterKind::GradientBevel) && f.knockout) {
+            knockout = true;
+            break;
+        }
+    }
+    if (!knockout) {
+        compositeOverRect(s.data(), buf, W, x0, y0, sw, sh);   // 对象本体最后合成
+        if (capture) {
+            filtercache::Composite c;
+            c.op = 0; c.x0 = x0; c.y0 = y0; c.sw = sw; c.sh = sh;
+            c.pix.assign(s.begin(), s.end());
+            capture->push_back(std::move(c));
+        }
     }
 }
 

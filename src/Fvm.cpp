@@ -811,9 +811,10 @@ inline void registerFvmOps() {
             // 例如 gs.TweenMax 把 ticker 挂在静态 timingSprite 上，若该静态变量在
             // 初始化方法里写好、在另一方法里读回时丢失，timingSprite.addEventListener
             // 就会这样消失 —— 补间被创建却永不推进（换装悬停无动画即此）。
-            std::fprintf(stderr, "[callvoid-null] .%s argc=%zu 接收者=%s\n",
+            std::fprintf(stderr, "[callvoid-null] .%s argc=%zu 接收者=%s mi=%u pc=%zu\n",
                          mname.c_str(), cargs.size(),
-                         objv.kind==VKind::Null ? "null" : "undefined"); });
+                         objv.kind==VKind::Null ? "null" : "undefined", c.body.methodIndex, c.opPc);
+         });
     fvmOps().add(0x41, [](ExecCtx& c) {   // call
         uint32_t argc=c.in.u30(); std::vector<Value> cargs(argc);
         for(uint32_t k=0;k<argc;++k) cargs[argc-1-k]=c.pop();
@@ -4798,6 +4799,18 @@ void Vm::registerNativeClasses() {
                            "Tween", "TweenLite", "TweenMax", "NetConnection", "NetStream"}) {
         auto c = mkClass(nm, ObjKind::Generic);
         auto cd = c->classDef;
+        // Error：AS3 代码用 new Error("…") 报错，message/name 若不保存，
+        // 未捕获异常的日志只剩 [object Error]，无法定位真正的原因。
+        if (std::strcmp(nm, "Error") == 0) {
+            cd->ctor = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+                if (self) {
+                    self->props["name"] = Value::str("Error");
+                    self->props["message"] = Value::str(a.empty() ? "" : a[0].toString());
+                    self->props["errorID"] = Value::intg(a.size() > 1 ? a[1].toInt() : 0);
+                }
+                return Value::undefined();
+            };
+        }
         const bool isByteArray = std::strcmp(nm, "ByteArray") == 0;
         const bool isXml = std::strcmp(nm, "XML") == 0 || std::strcmp(nm, "XMLList") == 0;
         // 通用：toString（XML/XMLList 用真实序列化实现，稍后单独挂接）
@@ -8216,11 +8229,11 @@ static void dumpDisplayTree(const std::shared_ptr<DisplayObject>& d, int level, 
     Matrix w = displayWorldMatrix(d, movie);   // 已是设备像素
     std::string ownerCls = "-";
     if (auto ow = d->owner.lock()) ownerCls = ow->className;
-    std::printf("[tree] lvl=%d name=%s cid=%u depth=%d kids=%zu f=%d built=%d vis=%d "
+    std::printf("[tree] lvl=%d name=%s cid=%u depth=%d kids=%zu f=%d built=%d vis=%d a=%.2f clip=%u "
                 "xy=(%.1f,%.1f) world=(%.1f,%.1f) scale=(%.2f,%.2f) rot=%.1f cls=%s\n",
                 level, d->name.c_str(), static_cast<unsigned>(d->characterId), d->depth,
                 d->children.size(), d->currentFrame, static_cast<int>(d->timelineBuilt),
-                static_cast<int>(d->visible),
+                static_cast<int>(d->visible), d->alpha, d->clipDepth,
                 d->x, d->y, w.tx, w.ty, d->scaleX, d->scaleY, d->rotation, ownerCls.c_str());
     if (d->characterId) {
         auto it = movie.characters.find(d->characterId);
@@ -8821,9 +8834,17 @@ Value Vm::exec(const abc::MethodBody& body, const std::vector<Value>& args,
                 // 诊断：记录异常逃逸点。带调用深度的消息用于区分"被 AVM2 catch
                 // 正常消化"与"穿过若干原生 C++ 帧"（后者往往意味着异常被静默吞掉，
                 // 例如 GS 的 to() 中途失败导致补间从未注册进 masterList）。
-                if (std::getenv("SWF_EXC_DBG"))
-                    std::fprintf(stderr, "[exc] depth=%d val=%s (pc=%zu)\n",
-                                 g_execDepth, t.value.toString().c_str(), opPc);
+                if (std::getenv("SWF_EXC_DBG")) {
+                    std::string extra;
+                    if (t.value.obj) {
+                        auto mi = t.value.obj->props.find("message");
+                        if (mi != t.value.obj->props.end()) extra = mi->second.toString();
+                        auto ni = t.value.obj->props.find("name");
+                        if (ni != t.value.obj->props.end()) extra = ni->second.toString() + ": " + extra;
+                    }
+                    std::fprintf(stderr, "[exc] depth=%d val=%s msg=%s (pc=%zu)\n",
+                                 g_execDepth, t.value.toString().c_str(), extra.c_str(), opPc);
+                }
                 const int hIdx = ec.findHandler(opPc, t.value);
                 if (hIdx >= 0) {
                     const auto& eh = body.exceptionHandlers;
