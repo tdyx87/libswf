@@ -2818,6 +2818,12 @@ Value Vm::getPropertyImpl(std::shared_ptr<Object> obj, const std::string& name) 
         // 中存在同名具名子实例时，跳过 slot 交给下面 2.5 的具名子实例解析。
         bool bindChild = false;
         if (sp->second.isUndefined() && obj->display) {
+            // Flash 中时间轴具名子实例在构造函数运行前就已存在；本引擎若尚未建帧，
+            // 这里先补建首帧，再判断是否有同名子实例。否则类里声明了同名 slot
+            // （如日历 SimpleCanlendar.dateMc/monMc）时，slot 的 undefined 会让
+            // 访问提前返回，永远拿不到时间轴子实例。
+            if (obj->display->characterId != 0 && !obj->display->timelineBuilt)
+                ensureFirstFrameBuilt(obj->display);
             for (auto& c : obj->display->children)
                 if (c && c->name == name) { bindChild = true; break; }
         }

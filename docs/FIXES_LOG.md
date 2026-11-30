@@ -1524,3 +1524,33 @@ Flash 的次序相反——子实例在构造函数运行前就已存在。于�
   `container.addChildAt(day, 0)` 的 `container` 在这一刻读到 null（脚本随后确实给
   它赋了 MovieClip），日期格子被丢弃；结果页日历的星期也不对。属于构造时序 +
   `getlex` 读取顺序问题，需单独排查。
+## FIX-2026-034：swf5 菜单日历没有日期数字——类 slot 抢先于同名时间轴子实例（2026-12-01）
+
+### 问题
+菜单右侧的日历只画出 `Mon` / `Jan` 和一个空的日期格，没有日期数字，星期与月份也不是当天。
+
+### 根因
+`binding.SimpleCanlendar` 的类实例成员里声明了 `dateMc` / `monMc` / `dayTxt` / `yearTxt`，
+构造脚本 `init` 里 `this["dateMc"].gotoAndStop(...)` 读到的却是 `undefined`：
+
+- `getPropertyImpl()` 先查类 slot，而 slot 的初值是 `undefined`，该分支直接 return，
+  永远走不到后面"同名时间轴具名子实例"的解析；
+- 这些子实例属于该剪辑的时间轴，访问属性时本引擎还没有建首帧。
+
+Flash 中具名子实例在构造函数运行前就已存在。因此按 Flash 语义：slot 为 `undefined` 时，
+若对象有显示体且尚未建帧（`characterId != 0 && !timelineBuilt`），先补建首帧，
+再判断是否存在同名子实例；命中则继续走具名子实例分支。
+
+### 修复落点
+- `src/Fvm.cpp` `Vm::getPropertyImpl()`：slot 为 `undefined` 且对象有 display 时，
+  先 `ensureFirstFrameBuilt()`，再匹配同名子实例。
+
+### 回归验证（A/B：HEAD 不含此改动的 Release 二进制 vs 本改动二进制）
+- 静态帧：swf3 第 5/30/60/90/130/180/240/300 帧、swf4 第 5/30/60/100/150/200/260/320/400 帧，
+  两次渲染的 PNG md5 全部一致。
+- swf5 菜单第 60 帧：唯一差异区域是日历日期格 (88,224)-(186,281)：旧版 `Mon / Jan` +
+  空日期格，新版 `Tue / Dec / 2026` + 大红 `1`（2026-12-01 正是周二）。
+- swf5 `--play-game 760`（进入测试 + Q1 + Q2，第 30/150/270/350/430/510 帧点击）：
+  两版逐帧 `step=/frame=` 轨迹 758 行完全一致；760 帧里只有第 0–31 帧不同，
+  差异仍只落在上述日历日期格，第 32 帧起至第 759 帧 PNG 逐字节相同。
+- `ctest -C Release --output-on-failure`：25/25 通过。
