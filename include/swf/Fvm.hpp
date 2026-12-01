@@ -384,6 +384,8 @@ private:
     std::shared_ptr<Object> objectForDisplay(const std::shared_ptr<DisplayObject>& d);
     // 命中测试；chain 自根到命中最深对象，未命中时 chain 仅含根（事件仍派发给舞台）。
     std::vector<std::shared_ptr<DisplayObject>> hitChain(double x, double y);
+    // AS3 DisplayObject.width/height：对象局部坐标系（像素）下内容的包围盒。
+    void displayLocalBounds(const std::shared_ptr<DisplayObject>& d, double& w, double& h);
     // 以 chain 中的对象为目标派发事件（bubbles=true 时向祖先冒泡）。
     void dispatchMouseEvent(const std::string& type,
                             const std::vector<std::shared_ptr<DisplayObject>>& chain,

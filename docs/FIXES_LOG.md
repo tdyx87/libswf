@@ -1593,3 +1593,50 @@ GPU 适配器 `GpuRenderSink::endFilteredLayer()` 没有跟着改：
 ### 说明
 - `d3drender/` 是 swfparser 的兄弟目录（不是本仓库的一部分、也没有独立 git），
   渲染器改动随该目录一起生效，不包含在本次提交里。
+
+---
+
+## FIX-2026-036：AVM2 缺 rollOver/rollOut、width/height、localToGlobal（swf5 首页语言下拉框打不开）
+
+- **日期**：2026-12-01
+- **状态**：已修复，已验证（ctest 25/25 通过，软件光栅与 GPU 两条路径）
+- **严重度**：中高（语言选择器完全不可用）
+
+### 问题
+`swf5.swf` 首页右下角的语言选择器（`CountriesBox`，角色 1515）点击/悬停都没有反应，
+下拉列表 `popList`（角色 1514，21 个语言项）始终 `visible=0`。
+
+### 根因（三层，缺一不可）
+1. **没有 rollOver/rollOut 派发**：`Vm::setMousePosition()` 只派发 `mouseOut`/`mouseOver`。
+   `CountriesBox.initEvent()` 注册的是 `MouseEvent.ROLL_OVER` / `ROLL_OUT`（打开/关闭列表的
+   `overHandler`/`outHandler`），所以 `popList.visible = true` 永远不执行。
+2. **AVM2 没有 `width`/`height` getter**：`DisplayObject` 原生类只注册了
+   `x/y/scaleX/scaleY/rotation/alpha`。`CountriesBox.setPop()` 用
+   `pop[_blank].width/height` 计算语言项网格尺寸，取到 `undefined` 后 21 个项全部叠在
+   一个点上（`x≈0/-1`、`y≈0..-6`），即使列表显示出来也是一团白块。
+3. **没有 `localToGlobal` / `globalToLocal`**：`CountriesBox.initPos()` 用
+   `localToGlobal(0,0).y` 判断列表往哪个方向展开。拿不到值时 `mul` 落到 -1，11 行的大列表
+   朝屏幕下方展开（底部被裁掉）。
+
+### 修复落点
+| 文件 | 内容 |
+|---|---|
+| `src/Fvm.cpp` `Vm::setMousePosition()` | 在 `mouseOut`/`mouseOver` 之后补发 `rollOut`/`rollOver`；roll 事件只发给**指针真正离开/进入**的对象（按命中链求差集，从目标向上冒泡），避免在同一容器内部移动（从下拉框移到它展开的列表项）时误触发容器的 `rollOut` 把刚打开的面板关掉 |
+| `src/Fvm.cpp` `Vm::displayLocalBounds()`（新增，`Fvm.hpp` 声明） | 计算对象局部坐标系（像素）下内容的包围盒：按需展开时间轴帧（与 `getChildByName` 一致），累计形状/按钮包围盒，不含对象自身的 scale/rotation（Flash 语义） |
+| `src/Fvm.cpp` `registerFlashApi()` DisplayObject 注册段 | 新增 `width`/`height` getter（走 `displayLocalBounds`）；新增 `localToGlobal`/`globalToLocal`（用 `displayWorldMatrix` 及其逆矩阵，局部像素↔舞台像素） |
+| `src/Fvm.cpp` 调试输出 | `[evt] fire ...` 对 rollOver/rollOut 也打印，并把 `std::string` 用 `%s` 的旧写法改成 `type.c_str()` |
+
+### 验证（已执行）
+- `swfparser.exe swf5.swf --play-game 40 _hov --hover 30:475:390`：`popList` 变为 `vis=1`，
+  21 个语言项按 2 列 × 11 行排在选择器**上方**（不再出屏），`SWF_AS_DUMP_TREE` 中
+  `l_cn` 世界坐标 (417.9, 201.9)、`l_en_us` (492.9, 360.9)，尺寸 76×27.5。
+- 选中：`--hover 30:475:390 --click 34:456:216`（点在 `l_cn` 上）→ 选择器变为
+  中国国旗 + `中文`，列表关闭；点在选择器本体（475,398）不会误选，列表保持打开。
+- GPU 路径（`swfparser_gpu.exe ... --click 30:475:390`）同样能展开/选择，行为一致。
+- `ctest -C Release --output-on-failure`：25/25 通过。
+
+### 说明
+- 语言项的白色文字 (`DefineText` 颜色 255,255,255) 与半透明白卡片 (fill 255,255,255@30%)
+  都是 SWF 资产的原始配色，本次未改动美术；如需更高对比度需要单独调整素材/渲染，不在本修复范围。
+- 回归防护：修改 `setMousePosition`、`registerFlashApi` 的 DisplayObject 段或显示树包围盒
+  逻辑后，重跑 `ctest -C Release --output-on-failure`，并确认 swf5 首页下拉仍可展开/选中。

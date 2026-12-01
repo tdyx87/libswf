@@ -28,6 +28,8 @@ namespace fvm {
 // 前置声明（定义见文件后部“鼠标输入”一节）：舞台像素 -> 对象局部像素坐标。
 static bool displayLocalPoint(const std::shared_ptr<DisplayObject>& d, const Movie& movie,
                               double sx, double sy, double& lx, double& ly);
+// 前置声明（同上）：对象局部 twips -> 舞台设备像素的完整世界矩阵。
+static Matrix displayWorldMatrix(const std::shared_ptr<DisplayObject>& d, const Movie& movie);
 
 // 是否为 SWF 按钮角色（DefineButton2）：按钮没有时间轴，交互态由鼠标命中链维护后交给渲染器。
 static bool isButtonDisplay(const Movie& movie, const std::shared_ptr<DisplayObject>& d) {
@@ -6500,6 +6502,69 @@ void Vm::registerFlashApi() {
             };
             cd->instanceMembers.push_back(gm);
         }
+        // width/height：对象局部坐标系下内容的包围盒尺寸（Flash 语义）。
+        // 下拉框（CountriesBox.setPop）用它们计算弹出列表的网格尺寸与偏移，
+        // 缺了这两个 getter 会退化成 NaN/0，导致 21 个语言项全部堆叠在一点。
+        for (const char* pn : {"width", "height"}) {
+            Member gm; gm.kind = Member::Getter; gm.name = pn;
+            gm.native = [this, pn](std::shared_ptr<Object> self, const std::vector<Value>&) -> Value {
+                if (!self || !self->display) return Value::num(0);
+                double w = 0, h = 0;
+                displayLocalBounds(self->display, w, h);
+                return Value::num(std::string(pn) == "width" ? w : h);
+            };
+            cd->instanceMembers.push_back(gm);
+        }
+        // localToGlobal/globalToLocal：局部↔舞台坐标（像素）。
+        // 语言下拉框的 CountriesBox.initPos 用 localToGlobal(0,0).y 判断往哪个方向
+        // 展开；缺了它会得到 undefined，导致 21 项的大列表朝屏幕外展开。
+        Member l2g; l2g.kind = Member::Method; l2g.name = "localToGlobal";
+        l2g.native = [this](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+            double px = 0, py = 0;
+            if (!a.empty() && a[0].kind == VKind::Object && a[0].obj) {
+                auto ix = a[0].obj->props.find("x"), iy = a[0].obj->props.find("y");
+                if (ix != a[0].obj->props.end()) px = ix->second.toNumber();
+                if (iy != a[0].obj->props.end()) py = iy->second.toNumber();
+            }
+            float ox = static_cast<float>(px), oy = static_cast<float>(py);
+            if (self && self->display) {
+                Matrix w = displayWorldMatrix(self->display, movie_);
+                w.apply(static_cast<float>(px * 20.0), static_cast<float>(py * 20.0), ox, oy);
+            }
+            auto p = newObject(ObjKind::Generic, "Point");
+            p->props["x"] = Value::num(ox);
+            p->props["y"] = Value::num(oy);
+            auto g = globals_->props.find("Point");
+            if (g != globals_->props.end() && g->second.kind == VKind::Object && g->second.obj)
+                p->cls = g->second.obj->classDef;
+            return Value::object(p);
+        };
+        cd->instanceMembers.push_back(l2g);
+        Member g2l; g2l.kind = Member::Method; g2l.name = "globalToLocal";
+        g2l.native = [this](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+            double sx = 0, sy = 0;
+            if (!a.empty() && a[0].kind == VKind::Object && a[0].obj) {
+                auto ix = a[0].obj->props.find("x"), iy = a[0].obj->props.find("y");
+                if (ix != a[0].obj->props.end()) sx = ix->second.toNumber();
+                if (iy != a[0].obj->props.end()) sy = iy->second.toNumber();
+            }
+            float ox = static_cast<float>(sx), oy = static_cast<float>(sy);
+            if (self && self->display) {
+                Matrix inv;
+                if (displayWorldMatrix(self->display, movie_).invert(inv))
+                    inv.apply(static_cast<float>(sx), static_cast<float>(sy), ox, oy);
+                ox /= 20.0f;
+                oy /= 20.0f;
+            }
+            auto p = newObject(ObjKind::Generic, "Point");
+            p->props["x"] = Value::num(ox);
+            p->props["y"] = Value::num(oy);
+            auto g = globals_->props.find("Point");
+            if (g != globals_->props.end() && g->second.kind == VKind::Object && g->second.obj)
+                p->cls = g->second.obj->classDef;
+            return Value::object(p);
+        };
+        cd->instanceMembers.push_back(g2l);
         Member visG; visG.kind = Member::Getter; visG.name = "visible";
         visG.native = [](std::shared_ptr<Object> self, const std::vector<Value>&) -> Value {
             return Value::boolean(self && self->display && self->display->visible);
@@ -8234,6 +8299,76 @@ static Matrix displayWorldMatrix(const std::shared_ptr<DisplayObject>& d, const 
     return world;
 }
 
+// AS3 的 width/height：对象自身坐标系（像素）下内容的包围盒。
+// Flash 中这两个值在对象刚构造、尚未渲染时就已可用，所以这里先按需展开时间轴帧
+// （与 getChildByName 一致），再累计形状/按钮的包围盒；不含对象自身的 scale/rotation
+// （Flash 语义：width/height 是未缩放尺寸）。
+void Vm::displayLocalBounds(const std::shared_ptr<DisplayObject>& root, double& outW, double& outH) {
+    outW = outH = 0.0;
+    if (!root) return;
+    bool any = false;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    auto addRect = [&](const RectB& b, const Matrix& mm) {
+        const float cxs[4] = {static_cast<float>(b.x0), static_cast<float>(b.x1),
+                              static_cast<float>(b.x1), static_cast<float>(b.x0)};
+        const float cys[4] = {static_cast<float>(b.y0), static_cast<float>(b.y0),
+                              static_cast<float>(b.y1), static_cast<float>(b.y1)};
+        for (int k = 0; k < 4; ++k) {
+            float px = 0, py = 0;
+            mm.apply(cxs[k], cys[k], px, py);
+            if (!any) { x0 = x1 = px; y0 = y1 = py; any = true; }
+            else {
+                x0 = std::min(x0, px); y0 = std::min(y0, py);
+                x1 = std::max(x1, px); y1 = std::max(y1, py);
+            }
+        }
+    };
+    std::function<void(const std::shared_ptr<DisplayObject>&, const Matrix&)> walk =
+        [&](const std::shared_ptr<DisplayObject>& d, const Matrix& m) {
+        if (!d) return;
+        if (d->characterId) {
+            auto it = movie_.characters.find(d->characterId);
+            if (it != movie_.characters.end() && it->second) {
+                const auto& ch = *it->second;
+                if (ch.shape) addRect(ch.shape->bounds, m);
+                else if (ch.kind == Character::Kind::Button && ch.button) {
+                    const auto& bucket = !ch.button->hit.empty() ? ch.button->hit : ch.button->up;
+                    for (const auto& sub : bucket)
+                        if (sub.character && sub.character->shape)
+                            addRect(sub.character->shape->bounds, m.post(sub.matrix));
+                }
+            }
+        }
+        for (auto& c : d->children) {
+            if (!c) continue;
+            if (c->characterId && !c->timelineBuilt) applyTimelineFrame(c, c->currentFrame);
+            Matrix lt;
+            if (c->hasFull) {
+                lt.sx = static_cast<float>(c->fullA);
+                lt.r0 = static_cast<float>(c->fullB);
+                lt.r1 = static_cast<float>(c->fullC);
+                lt.sy = static_cast<float>(c->fullD);
+            } else {
+                double rad = c->rotation * 3.141592653589793 / 180.0;
+                double ca = std::cos(rad), sa = std::sin(rad);
+                lt.sx = static_cast<float>(c->scaleX * ca);
+                lt.r0 = static_cast<float>(-c->scaleX * sa);
+                lt.r1 = static_cast<float>(c->scaleY * sa);
+                lt.sy = static_cast<float>(c->scaleY * ca);
+            }
+            lt.tx = static_cast<float>(c->x * 20.0);
+            lt.ty = static_cast<float>(c->y * 20.0);
+            walk(c, m.post(lt));
+        }
+    };
+    if (root->characterId && !root->timelineBuilt) applyTimelineFrame(root, root->currentFrame);
+    Matrix ident;
+    walk(root, ident);
+    if (!any) return;
+    outW = (x1 - x0) / 20.0;
+    outH = (y1 - y0) / 20.0;
+}
+
 // 舞台像素点 -> 对象局部像素坐标（AS3 mouseX/mouseY、MouseEvent.localX 语义）。
 static bool displayLocalPoint(const std::shared_ptr<DisplayObject>& d, const Movie& movie,
                               double sx, double sy, double& lx, double& ly) {
@@ -8409,8 +8544,8 @@ void Vm::dispatchMouseEvent(const std::string& type,
         return p != ev->props.end() && p->second.toBool();
     };
     if (std::getenv("SWF_EVT_DBG") &&
-        (type == "mouseOver" || type == "mouseOut")) {
-        std::fprintf(stderr, "[evt] fire %s targets=", type);
+        (type == "mouseOver" || type == "mouseOut" || type == "rollOver" || type == "rollOut")) {
+        std::fprintf(stderr, "[evt] fire %s targets=", type.c_str());
         for (auto& tg : targets)
             std::fprintf(stderr, "%s(%s,cid=%u) ", tg->className.c_str(),
                          tg->display ? tg->display->name.c_str() : "-",
@@ -8455,8 +8590,20 @@ void Vm::setMousePosition(double x, double y) {
             if (isButtonDisplay(movie_, d) &&
                 std::find(chain.begin(), chain.end(), d) == chain.end())
                 d->buttonState = 0;
+        // Flash 语义：鼠标进出时除 mouseOut/mouseOver 外还要派发 rollOut/rollOver。
+        // roll 事件只发给指针真正离开/进入的对象（从目标向上冒泡），而不是整条命中链；
+        // 否则在同一个容器内部移动（例如从下拉框移到它展开的列表项）会误触发容器的
+        // rollOut，把刚打开的面板关掉。
+        std::vector<std::shared_ptr<DisplayObject>> left, entered;
+        for (auto& d : mouseOverChain_)
+            if (std::find(chain.begin(), chain.end(), d) == chain.end()) left.push_back(d);
+        for (auto& d : chain)
+            if (std::find(mouseOverChain_.begin(), mouseOverChain_.end(), d) == mouseOverChain_.end())
+                entered.push_back(d);
         if (!mouseOverChain_.empty()) dispatchMouseEvent("mouseOut", mouseOverChain_, true);
+        if (!left.empty()) dispatchMouseEvent("rollOut", left, true);
         dispatchMouseEvent("mouseOver", chain, true);
+        if (!entered.empty()) dispatchMouseEvent("rollOver", entered, true);
         mouseOverChain_ = chain;
     }
     // 命中链上的按钮：指针在按钮上为 Over，按下且仍在被按按钮内为 Down
