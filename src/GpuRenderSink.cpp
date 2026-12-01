@@ -855,10 +855,27 @@ void GpuRenderSink::endFilteredLayer() {
     m_filterStack.pop_back();
     if (!filters) return;   // BeginLayer 失败：内容已经直接画好
 
+    // 挖空（knockout）：Flash 中本体像素不参与合成，只保留滤镜结果。
+    // swf5 答题卡的 #333 点击热区带 knockout 内发光，丢弃本体后才会露出底下
+    // 的两张题目图片；否则整块灰色底板会盖住选项（软件端同名问题见 FIX-2026-032）。
+    bool knockout = false;
+    for (const Filter& f : *filters) {
+        if ((f.kind == FilterKind::Glow || f.kind == FilterKind::DropShadow ||
+             f.kind == FilterKind::Bevel || f.kind == FilterKind::GradientGlow ||
+             f.kind == FilterKind::GradientBevel) && f.knockout) {
+            knockout = true;
+            break;
+        }
+    }
+
+    // 滤镜按声明顺序作用于层：Blur 直接改层（离屏模糊），投影/辉光把一份模糊后的
+    // 层 alpha 着色合成（outer 到父目标、inner 回到层内），最后合成层本体。
     for (const Filter& f : *filters) {
         if (std::getenv("SWF_GPU_DBG"))
-            std::fprintf(stderr, "[filter] kind=%d blur=%.2ftw passes=%d dist=%.2ftw str=%.2f\n",
-                         (int)f.kind, f.blurX, f.passes, f.distance, f.strength);
+            std::fprintf(stderr, "[filter] kind=%d blur=%.2ftw passes=%d dist=%.2ftw "
+                                 "str=%.2f inner=%d knockout=%d\n",
+                         (int)f.kind, f.blurX, f.passes, f.distance, f.strength,
+                         (int)f.inner, (int)f.knockout);
         switch (f.kind) {
             case FilterKind::Blur: {
                 const BlurShape bs = BlurShapeOf(f);
@@ -876,9 +893,16 @@ void GpuRenderSink::endFilteredLayer() {
                     offy = static_cast<float>(f.distance * kPxPerTwip * std::sin(rad));
                 }
                 const BlurShape bs = BlurShapeOf(f);
-                m_renderer->DrawLayerShadow(offx, offy, bs.sx, bs.sy, ToColor(f.color),
-                                            std::max(0.0f, f.strength));
-                ++m_stats.shadows;
+                if (f.inner) {
+                    // 内发光只亮对象内侧边缘，绝不向对象外扩散。
+                    m_renderer->DrawLayerInnerGlow(bs.sx, bs.sy, ToColor(f.color),
+                                                   std::max(0.0f, f.strength));
+                    ++m_stats.innerGlows;
+                } else {
+                    m_renderer->DrawLayerShadow(offx, offy, bs.sx, bs.sy, ToColor(f.color),
+                                                std::max(0.0f, f.strength));
+                    ++m_stats.shadows;
+                }
                 break;
             }
 
@@ -889,7 +913,7 @@ void GpuRenderSink::endFilteredLayer() {
         }
     }
 
-    m_renderer->EndLayer();
+    m_renderer->EndLayer(!knockout);
 }
 
 }  // namespace swf

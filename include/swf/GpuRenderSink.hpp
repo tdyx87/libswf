@@ -9,7 +9,8 @@
 //   pushMask    -> swfr::Renderer::PushMask + AddMaskShape（组内多条形状取并集）
 //
 //   beginFilteredLayer -> swfr::Renderer::BeginLayer（离屏层）
-//   endFilteredLayer   -> BlurLayer / DrawLayerShadow / EndLayer
+//   endFilteredLayer   -> BlurLayer / DrawLayerShadow / DrawLayerInnerGlow / EndLayer
+//                         （knockout 时 EndLayer(false)：本体不参与合成）
 //
 // 尚未适配（骨架阶段，见 Stats 计数；内容按“无该效果”绘制或直接跳过）：
 //   - drawEditText：字符按字体嵌入轮廓绘制；仅“无嵌入字形”的设备字体回退字符不画
@@ -51,7 +52,8 @@ public:
         std::uint64_t maskGroups = 0;
         std::uint64_t filterLayers = 0;   // beginFilteredLayer 调用
         std::uint64_t blurs = 0;          // 已应用 Blur 滤镜
-        std::uint64_t shadows = 0;        // 已应用 DropShadow / Glow
+        std::uint64_t shadows = 0;        // 已应用 DropShadow / Glow（outer）
+        std::uint64_t innerGlows = 0;     // 已应用内发光（inner Glow / DropShadow）
         std::uint64_t filtersDropped = 0; // 未适配的滤镜种类（斜角/卷积/颜色矩阵）
         std::uint64_t blendFallback = 0;  // 后端不支持的混合模式 -> Normal
         std::uint64_t shapesCreated = 0;

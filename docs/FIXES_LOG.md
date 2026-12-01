@@ -1554,3 +1554,42 @@ Flash 中具名子实例在构造函数运行前就已存在。因此按 Flash �
   两版逐帧 `step=/frame=` 轨迹 758 行完全一致；760 帧里只有第 0–31 帧不同，
   差异仍只落在上述日历日期格，第 32 帧起至第 759 帧 PNG 逐字节相同。
 - `ctest -C Release --output-on-failure`：25/25 通过。
+
+## FIX-2026-035：swf5 答题选项在 D3D/GPU 播放器里仍是黑块——GPU sink 未实现 knockout 与内发光
+
+### 问题
+用 `swfplayer_gpu` / `swfparser_gpu`（D3D11 后端）打开 swf5 的答题测试，两张选项照片的位置仍是
+整块深灰黑卡；软件光栅器（`swfparser.exe`）同一帧已经能正常显示照片。
+
+### 根因
+FIX-2026-032 只在软件光栅器 `Render.cpp::applyFilters()` 里实现了 Flash 的 knockout 与 inner 语义，
+GPU 适配器 `GpuRenderSink::endFilteredLayer()` 没有跟着改：
+
+- 它无条件 `EndLayer()` 把层本体合成回父目标。答题卡的 `leftBt`/`rightBt` 是只含 `#333` 纯色
+  矩形的点击热区，带 knockout 辉光，Flash 中本体不可见，GPU 却把灰板完整画了出来，正好压在照片上；
+- inner 内发光同样被当成 outer 阴影处理，向对象外扩散，与 Flash 语义相反。
+
+### 修复落点
+- `../d3drender/render/Renderer.h` / `Renderer.cpp`
+  - 新增 `DrawLayerInnerGlow()`：把层模糊一份，用新增的 shader mode 7 按
+    `max(0, 本体 alpha − 模糊 alpha)` 着色，再合回离屏层（只亮对象内侧边缘，不向对象外产生像素）；
+    `DrawEffectQuadRaw/Rect` 增加第二个 SRV（t1 = 模糊后的层 alpha）；
+  - `EndLayer(bool composite = true)`：`composite=false` 时不合成层本体，对应 knockout。
+- `src/GpuRenderSink.cpp` `endFilteredLayer()`
+  - 任一辉光/投影/斜角/渐变滤镜带 knockout 时 `EndLayer(false)`；
+  - `Filter::inner` 走 `DrawLayerInnerGlow()`，outer 仍走 `DrawLayerShadow()`。
+- `include/swf/GpuRenderSink.hpp`：文档与 `Stats::innerGlows` 计数。
+
+### 回归验证
+- `swfparser_gpu swf5.swf --render ... --frame 200 --click 30:470:150 --click 150:185:390`：
+  `Question: 1/10` 两张照片（小提琴 / 架子鼓）完整显示，不再有黑块；
+  `--frame 430`（Q3）照片正常；`--frame 1200` 完整一局到结果页 `You are a Lovely Lamb!`，
+  `TRY AGAIN` / `SEND TO FRIENDS` / `More games` 与日历均正常。
+- `SWF_GPU_DBG=1` 审计：swf3 第 130 帧、swf4 第 200 帧、swf5 菜单第 60 帧的滤镜全部
+  `inner=0 knockout=0`，本次改动不触及这些画面；GPU 渲染出的菜单/标题/背景与改前一致。
+- `test_gpu_parity.exe`：全部用例 CPU == GPU（mean=0 max=0）。
+- `ctest -C Release --output-on-failure`：25/25 通过。
+
+### 说明
+- `d3drender/` 是 swfparser 的兄弟目录（不是本仓库的一部分、也没有独立 git），
+  渲染器改动随该目录一起生效，不包含在本次提交里。
