@@ -182,6 +182,10 @@ struct DisplayObject {
     int currentFrame = 0;
     bool playing = true;
     int depth = -1;                // 时间轴放置深度（-1 = AS3 addChild 创建）
+    // 脚本用 addChildAt/setChildIndex/swapChildren 显式定位过的动态子对象：
+    // 重建时间轴帧时按原数组位置插回；否则（普通 addChild）按 Flash 语义
+    // 位于时间轴内容之后（显示列表末尾）。
+    bool scriptOrdered = false;
     std::uint16_t clipDepth = 0;   // PlaceObject 的裁剪深度；>0 表示自身是遮罩层（不绘制）
     float ratio = 0.0f;            // PlaceObject 的 Morph 插值比例（0..1）
     bool timelineBuilt = false;    // children 是否由时间轴帧内容构建（渲染时不再重复绘制整段精灵）

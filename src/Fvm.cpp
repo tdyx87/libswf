@@ -6263,6 +6263,7 @@ void Vm::registerFlashApi() {
             detachFromParent(child);
             child->parent = self->display;
             child->depth = -1;   // 脚本添加的对象没有 SWF PlaceObject depth
+            child->scriptOrdered = false;   // addChild：追加到显示列表末尾
             self->display->children.push_back(child);
             // Flash 语义：影片剪辑一进入显示列表（构造后 addChild）就已经持有其时间轴
             // 第 1 帧的子实例。此前一律拖到下一帧才构建，构造函数里紧接着的
@@ -6402,6 +6403,7 @@ void Vm::registerFlashApi() {
             auto& ch = self->display->children;
             child->parent = self->display;
             child->depth = -1;
+            child->scriptOrdered = true;   // addChildAt：位置由脚本显式指定
             int i = a[1].toInt();
             if (i < 0) i = 0;
             if (i > static_cast<int>(ch.size())) i = static_cast<int>(ch.size());
@@ -6419,6 +6421,7 @@ void Vm::registerFlashApi() {
                                    [&](const std::shared_ptr<DisplayObject>& c) { return c.get() == child.get(); });
             if (it == ch.end()) return Value::undefined();
             ch.erase(it);
+            child->scriptOrdered = true;   // setChildIndex：位置由脚本显式指定
             int i = a[1].toInt();
             if (i < 0) i = 0;
             if (i > static_cast<int>(ch.size())) i = static_cast<int>(ch.size());
@@ -6436,7 +6439,11 @@ void Vm::registerFlashApi() {
                 if (it->get() == a[0].obj->display.get()) p = it;
                 if (it->get() == a[1].obj->display.get()) q = it;
             }
-            if (p != ch.end() && q != ch.end()) std::iter_swap(p, q);
+            if (p != ch.end() && q != ch.end()) {
+                std::iter_swap(p, q);
+                (*p)->scriptOrdered = true;   // swapChildren：位置由脚本显式指定
+                (*q)->scriptOrdered = true;
+            }
             return Value::undefined();
         };
         cd->instanceMembers.push_back(swc);
@@ -6446,8 +6453,11 @@ void Vm::registerFlashApi() {
             if (!self || !self->display || a.size() < 2) return Value::undefined();
             auto& ch = self->display->children;
             const int i = a[0].toInt(), j = a[1].toInt();
-            if (i >= 0 && j >= 0 && i < static_cast<int>(ch.size()) && j < static_cast<int>(ch.size()))
+            if (i >= 0 && j >= 0 && i < static_cast<int>(ch.size()) && j < static_cast<int>(ch.size())) {
                 std::iter_swap(ch.begin() + i, ch.begin() + j);
+                ch[static_cast<std::size_t>(i)]->scriptOrdered = true;
+                ch[static_cast<std::size_t>(j)]->scriptOrdered = true;
+            }
             return Value::undefined();
         };
         cd->instanceMembers.push_back(swa);
@@ -7420,11 +7430,17 @@ void Vm::applyTimelineFrame(const std::shared_ptr<DisplayObject>& d, int frameIn
     // 时间轴内容末尾，导致 addChildAt / setChildIndex / swapChildren 设定的
     // 层级在下一帧被重置。按原索引插回即可跨帧保持脚本设定的显示顺序。
     std::vector<std::pair<int, std::shared_ptr<DisplayObject>>> codePositions;
+    // 普通 addChild 的动态子对象：Flash 语义是追加到显示列表末尾（最上层）。
+    // 之前一律按"重建前的绝对索引"插回，索引是在数组还短时记下的，时间轴后来
+    // 新增的子对象会把它们挤到时间轴内容之前 → 被底板盖住（swf3 标题屏按钮
+    // 的 LocalizedTextField 文字就是这样消失的）。
+    std::vector<std::shared_ptr<DisplayObject>> tailChildren;
     for (std::size_t k = 0; k < d->children.size(); ++k) {
         const auto& c = d->children[k];
         if (!c) continue;
         if (c->depth >= 0) existing[c->depth] = c;
-        else codePositions.emplace_back(static_cast<int>(k), c);
+        else if (c->scriptOrdered) codePositions.emplace_back(static_cast<int>(k), c);
+        else tailChildren.push_back(c);
     }
 
     std::vector<std::shared_ptr<DisplayObject>> out;
@@ -7549,6 +7565,7 @@ void Vm::applyTimelineFrame(const std::shared_ptr<DisplayObject>& d, int frameIn
         if (idx > static_cast<int>(out.size())) idx = static_cast<int>(out.size());
         out.insert(out.begin() + idx, cp.second);
     }
+    for (const auto& c : tailChildren) out.push_back(c);
     // 本帧已不存在的旧时间轴子实例：从显示树脱离（AS3 中的引用仍可继续使用）
     for (auto& kv : existing)
         if (kv.second) kv.second->parent.reset();

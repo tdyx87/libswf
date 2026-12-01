@@ -398,11 +398,18 @@ int main() {
         check(root->children.size() == 2, "timeline frame builds the placed children");
         auto code = std::make_shared<f::DisplayObject>();
         code->depth = -1;
+        code->scriptOrdered = true;   // addChildAt / setChildIndex 显式定位
         code->name = "scriptChild";
         root->children.insert(root->children.begin() + 1, code);
+        auto plain = std::make_shared<f::DisplayObject>();
+        plain->depth = -1;
+        plain->name = "addChildChild";   // 普通 addChild
+        root->children.push_back(plain);
         tlVm.setClipFrame(root, 1);
-        check(root->children.size() == 3 && root->children[1] == code,
-              "script child keeps its absolute index across timeline frames");
+        check(root->children.size() == 4 && root->children[1] == code,
+              "script child placed by addChildAt/setChildIndex keeps its index across timeline frames");
+        check(root->children.back() == plain,
+              "plain addChild child is drawn after timeline content (Flash display-list order)");
         auto owner = root->children[0]->owner.lock();
         check(owner != nullptr, "timeline child is bound to its AS3 owner");
         if (owner) {

@@ -1640,3 +1640,53 @@ GPU 适配器 `GpuRenderSink::endFilteredLayer()` 没有跟着改：
   都是 SWF 资产的原始配色，本次未改动美术；如需更高对比度需要单独调整素材/渲染，不在本修复范围。
 - 回归防护：修改 `setMousePosition`、`registerFlashApi` 的 DisplayObject 段或显示树包围盒
   逻辑后，重跑 `ctest -C Release --output-on-failure`，并确认 swf5 首页下拉仍可展开/选中。
+
+
+## FIX-2026-037：swf3 标题屏按钮与语言框文字不显示（addChild 动态子对象被摆到时间轴内容之下）
+
+- **日期**：2026-12-01
+- **状态**：已修复，已验证（ctest 25/25 通过）
+- **严重度**：中高（标题屏 `START` / `HOW TO PLAY`、语言选择器文字全部空白）
+
+### 问题
+`swf3.swf`（Ambulance Madness）标题屏：两个按钮只剩白色底板和右侧橙色色块，
+`START` / `HOW TO PLAY` 完全不显示；左上角语言选择框只剩白框和下拉箭头，
+没有 `English` 文字。
+
+### 根因
+`LocalizedTextField` 组件实例（`__id29_` / `__id28_`，cid=1203）的显示列表里：
+- 文字的持有者（cid=1845，内含 DefineEditText 1844）是脚本 `addChild` 出来的
+  动态子对象（`depth=-1`）；
+- 白色底板精灵（cid=979 → 978）是时间轴子对象（`depth=1`）。
+
+`Vm::applyTimelineFrame()` 重建时间轴帧时，把动态子对象按"重建前的**绝对索引**"
+插回：文字持有者当初是唯一子对象（索引 0），时间轴后来补上底板后，它就仍被插在
+底板**前面** → 先画文字、再画白底板，文字被完全盖住。
+Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即时间轴内容之上），
+只有 `addChildAt` / `setChildIndex` 显式定位过的才保留指定位置。
+
+### 修复落点
+- `include/swf/Fvm.hpp`：`DisplayObject` 新增 `scriptOrdered`（脚本显式定位过）。
+- `src/Fvm.cpp`
+  - `addChild`：`scriptOrdered=false`（追加到显示列表末尾）；
+  - `addChildAt` / `setChildIndex` / `swapChildren` / `swapChildrenAt`：
+    `scriptOrdered=true`（位置由脚本显式指定）；
+  - `applyTimelineFrame()`：只有 `scriptOrdered` 的动态子对象按原绝对索引插回，
+    其余普通 `addChild` 的一律排在时间轴子对象之后。
+- `tests/test_avm2_runtime.cpp`：原"脚本子对象保持绝对索引"用例改为覆盖两条语义
+  （显式定位的保持索引、普通 addChild 位于时间轴内容之后）。
+
+### 回归验证
+- `ctest -C Release --output-on-failure`：25/25 通过。
+- `swfparser.exe swf3.swf --play-game 540`：`p_0539.png` 显示 `START`、`HOW TO PLAY`、
+  语言框 `English` + 国旗 + 下拉箭头；与修复前同帧逐像素比较，差异区域只有
+  `(8,11)-(153,263)`（语言框和两条按钮文字），其余像素完全一致。
+- swf5 `--play-game 60`：菜单正常（日历 `Wed / Dec / 2 / 2026`、答题按钮、
+  `More games`、`English (US)`）；`--hover 30:475:390` 语言下拉仍可展开
+  （`popList` vis=1、21 个子项）。
+- swf4 `--play-game 200`：无崩溃，加载动画正常。
+
+### 说明
+- 上一轮在 swf3 标题屏静止悬停在 (250,420) 看到的命中链抖动（`[Stage, lib.Intro]`
+  与 `[Stage, lib.Intro, 1551/71, 1529/5]` 之间跳变）与本次无关：该点上是入场动画
+  里旋转的装饰几何逐帧进出，属于内容动画本身，画面像素不受影响。
