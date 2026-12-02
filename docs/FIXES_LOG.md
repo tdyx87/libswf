@@ -1712,3 +1712,33 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
 
 ### 说明
 - 小字外圈那层粗黑边来自 SWF 自带的 Glow/DropShadow（blur 2~4px、strength 3/20）作用在 12px 字上；CPU 与 GPU 两条渲染路径对同一画面表现一致，属该美术资源的贴纸样式，本次只改善字形本体边缘。
+## FIX-2026-039 GPU 播放器把带投影的文本层渲染成白色实心块
+
+### 现象
+- `swfparser_gpu.exe swf3.swf --range 118:122`：载入屏 `LOADING...` 整行糊成一个白色实心块，
+  字完全看不见；同帧底部贴纸文字 `HIGH SCORES & ACHIEVEMENTS AT:` 与百分比正常。
+
+### 原因
+- 该文本显示对象带 SWF 自带 DropShadow（颜色 #333333、blur 80tw=4px、strength 20）。
+- GPU 后端（../d3drender）的投影/辉光着色器（mode 5）先算
+  `a = tex.a * color.a * strength`，再输出 `float4(color.rgb * a, a)`：a 没有钳制，
+  放大 20 倍后 0.2*20=4，被 UNORM 渲染目标截到 1.0，于是 #333 的暗影变成纯白不透明色块；
+  alpha 同样被截到 1，模糊轮廓连字间缝隙一起铺满，字形被吃掉。
+- 软件端 `compositeColorA` 先把 alpha 钳到 1 再乘颜色（`sa = clamp(alpha*strength*colorAlpha, 0, 1)`），
+  所以同一帧只有 GPU 出现白块。
+
+### 修复
+- `../d3drender/render/Renderer.cpp` 的 `PSMain` mode 5：
+  `a = saturate(tex.a * gColor.a * gParams.y)`，与 mode 7（内发光）及软件端合成公式一致。
+
+### 验证
+- 构建通过；`ctest -C Release --output-on-failure`：25/25 通过；
+- CPU / GPU 同帧（swf3 第 118~121 帧）对比：`LOADING...` 字身 #FFFFFF、字间缝隙 #333333，
+  与 CPU 逐像素一致（仅剩两套光栅器的抗锯齿差异），白块消失；
+- swf4 / swf5 GPU 抓帧正常，无回归。
+
+### 说明
+- 顺带确认 `LOADING...` 不走字形网格与填充规则（EvenOdd 实验对结果无影响），问题纯在滤镜合成；
+- 本轮临时探针（SWF_GPU_EVENODD / SWF_MESH_DBG / SWF_GPU_NOFILTER / SWF_GPU_FXONLY /
+  SWF_GPU_F0 / SWF_GPU_SKIPWHITE / SWF_CPU_FDBG / SWF_OBJF_DBG / SWF_GPU_LAYERDBG）已全部删除。
+
