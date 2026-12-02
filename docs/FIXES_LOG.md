@@ -1690,3 +1690,25 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
 - 上一轮在 swf3 标题屏静止悬停在 (250,420) 看到的命中链抖动（`[Stage, lib.Intro]`
   与 `[Stage, lib.Intro, 1551/71, 1529/5]` 之间跳变）与本次无关：该点上是入场动画
   里旋转的装饰几何逐帧进出，属于内容动画本身，画面像素不受影响。
+
+## FIX-2026-038 swf3 小字字形边缘发胖：字形填充改为高垂直采样 + 一次合成
+
+### 现象
+- swf3 载入屏 `LOADING...`、标题屏 `HIGH SCORES & ACHIEVEMENTS AT:` 等 8~15px 小字笔画粘连、边缘发胖。
+
+### 原因
+- 字形按填充样式逐个 `fillStyleOf` 后立即各自合成：同一字形内多个/相邻填充的 1px 抗锯齿边缘被重复叠加覆盖，边缘整体变粗；
+- 普通图形填充默认只有 2 条垂直子扫描线，小字形上每像素的垂直量化误差直接吃掉笔画之间 1px 的缝隙。
+
+### 修复
+- `src/Render.cpp` 新增 `aaYTextSamples()`（默认 4 条，可用 `SWF_AA_TEXT` 覆盖）；
+- `fillContours` / `fillEdgesWinding` / `fillStyleOf` 增加 `minYSub` 参数：只抬高采样数，不降低原有细线加采样规则；
+- 新增 `fillTextShape()`：同一字形全部填充共用一个 `FillAccum`，最后整批合成一次；软件 sink 的 `drawGlyph` 与 `renderEditText` 统一改走它。
+
+### 验证
+- 构建通过；`ctest -C Release --output-on-failure`：25/25 通过；
+- `swf3.swf --play-game 545`：`p_0120.png` 文字区域与 4x 超采样降采样参照对比，白色像素 483→475（参照 473），MAE 13.63→13.47；
+- swf5 `--play-game 60`、swf4 `--play-game 200` 正常渲染，无回归。
+
+### 说明
+- 小字外圈那层粗黑边来自 SWF 自带的 Glow/DropShadow（blur 2~4px、strength 3/20）作用在 12px 字上；CPU 与 GPU 两条渲染路径对同一画面表现一致，属该美术资源的贴纸样式，本次只改善字形本体边缘。

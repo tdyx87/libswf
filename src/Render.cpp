@@ -511,9 +511,25 @@ static int aaYSamples() {
     return n;
 }
 
+// 字形（以及静态/动态文本）的垂直子扫描线条数。
+// 文本是 8~15px 的小形状，一个像素的垂直量化误差就会把一横一竖糊成两行灰，
+// 相邻笔画间的 1px 缝隙因此消失、字看起来“粘”在一起。Flash 对小字形用更密的
+// 采样；这里同样给字形单独提高下限（面积小，开销可忽略），并保留环境覆盖。
+static int aaYTextSamples() {
+    static const int n = [] {
+        const char* e = std::getenv("SWF_AA_TEXT");
+        int v = e ? std::atoi(e) : 4;
+        if (v < 1) v = 1;
+        if (v > 16) v = 16;
+        return v;
+    }();
+    return n;
+}
+
 void fillContours(const std::vector<Contour>& contours, const Matrix& M, const Matrix& Minv,
                   const Paint& paint, std::uint8_t* buf, int W, int H, float alphaMul = 1.0f,
-                  BlendMode bm = BlendMode::Normal, FillAccum* acc = nullptr) {
+                  BlendMode bm = BlendMode::Normal, FillAccum* acc = nullptr,
+                  int minYSub = 0) {
     struct Edge { float x0, y0, x1, y1; };
     // 每个轮廓单独成组（保留下面的"嵌套 = 洞、部分重叠 = 并集"判定）。
     struct Poly {
@@ -599,7 +615,8 @@ void fillContours(const std::vector<Contour>& contours, const Matrix& M, const M
     // 否则连续细线会被 2 条子扫描线漏采样成虚线。
     const double bboxW = static_cast<double>(x1) - x0 + 1.0;
     const double avgThick = std::fabs(area2) * 0.5 / bboxW;
-    const int rowSub = avgThick < 2.0 ? aaYThinSamples() : aaYSamples();
+    int rowSub = avgThick < 2.0 ? aaYThinSamples() : aaYSamples();
+    if (minYSub > rowSub) rowSub = minYSub;
     DevPaint dp; dp.setup(paint, Minv, alphaMul, bm);
     parallelBands(y0, y1, [&](int ya, int yb) {
         // 行缓冲按线程私有分配（行带内复用），避免跨线程共享写。
@@ -736,7 +753,7 @@ static void edgesCoverageRow(const std::vector<DEdge>& es, const std::vector<int
 void fillEdgesWinding(const std::vector<FillEdge>& edges, const Matrix& M, const Matrix& Minv,
                       const Paint& paint, std::uint8_t* buf, int W, int H,
                       float alphaMul = 1.0f, BlendMode bm = BlendMode::Normal,
-                      FillAccum* acc = nullptr) {
+                      FillAccum* acc = nullptr, int minYSub = 0) {
     if (edges.empty()) return;
     typedef DEdge E;
     // 边表按整次填充一次性构建：变换后的边与包围盒只算一遍，行带内复用。
@@ -772,7 +789,8 @@ void fillEdgesWinding(const std::vector<FillEdge>& edges, const Matrix& M, const
     // 2 条垂直子扫描线下会整行漏采样、断成虚线，改用更密的子扫描线。
     const double bboxW = static_cast<double>(xx1) - xx0 + 1.0;
     const double avgThick = std::fabs(area2) * 0.5 / bboxW;
-    const int nsub = avgThick < 2.0 ? aaYThinSamples() : aaYSamples();
+    int nsub = avgThick < 2.0 ? aaYThinSamples() : aaYSamples();
+    if (minYSub > nsub) nsub = minYSub;
     DevPaint dp; dp.setup(paint, Minv, alphaMul, bm);
     // 默认按非零环绕规则（规范 UsesFillWindingRule 决定，形状级已在 Paint::winding 中处理）。
     const int rule = 0;
@@ -846,11 +864,11 @@ void fillEdgesWinding(const std::vector<FillEdge>& edges, const Matrix& M, const
 // 缺边时回退到轮廓 + 启发式（用于变形插值等没有边数据的场合）。
 void fillStyleOf(const Shape& shape, std::size_t i, const Matrix& M, const Matrix& Minv,
                  const Paint& p, std::uint8_t* buf, int W, int H, float alphaMul, BlendMode bm,
-                 FillAccum* acc = nullptr) {
+                 FillAccum* acc = nullptr, int minYSub = 0) {
     if (i < shape.fillEdges.size() && !shape.fillEdges[i].empty()) {
-        fillEdgesWinding(shape.fillEdges[i], M, Minv, p, buf, W, H, alphaMul, bm, acc);
+        fillEdgesWinding(shape.fillEdges[i], M, Minv, p, buf, W, H, alphaMul, bm, acc, minYSub);
     } else if (i < shape.fillPaths.size() && !shape.fillPaths[i].empty()) {
-        fillContours(shape.fillPaths[i], M, Minv, p, buf, W, H, alphaMul, bm, acc);
+        fillContours(shape.fillPaths[i], M, Minv, p, buf, W, H, alphaMul, bm, acc, minYSub);
     }
 }
 
@@ -1740,6 +1758,58 @@ static void layoutEditTextCore(const EditText& et, const Matrix& world,
     }
 }
 
+// 文本字形的软件光栅化：
+// 1) 同一字形的所有填充样式共享一次覆盖率累积、最后整批合成。先前逐个填充各自
+//    合成时，相邻/重叠填充的 1px 抗锯齿边缘会被多次叠加，字形边缘发胖，12px
+//    小字的笔画之间本来就只有 1px 缝隙，一胖就粘成一团。
+// 2) 垂直子扫描线数取 aaYTextSamples()（比普通图形更密）：小字形上每像素的
+//    垂直量化误差都直接吃掉笔画缝隙。
+static void fillTextShape(const Shape& shape, const Matrix& M, const Paint& p,
+                          std::uint8_t* buf, int W, int H, float alpha, BlendMode bm) {
+    if (shape.fillStyles.empty()) return;
+    float lx0 = 1e9f, ly0 = 1e9f, lx1 = -1e9f, ly1 = -1e9f;
+    for (std::size_t i = 0; i < shape.fillStyles.size(); ++i) {
+        if (i < shape.fillEdges.size() && !shape.fillEdges[i].empty()) {
+            for (const auto& e : shape.fillEdges[i]) {
+                lx0 = std::min(lx0, std::min(e.x0, e.x1)); ly0 = std::min(ly0, std::min(e.y0, e.y1));
+                lx1 = std::max(lx1, std::max(e.x0, e.x1)); ly1 = std::max(ly1, std::max(e.y0, e.y1));
+            }
+        } else if (i < shape.fillPaths.size()) {
+            for (const auto& ct : shape.fillPaths[i])
+                for (std::size_t k = 0; k < ct.xs.size(); ++k) {
+                    lx0 = std::min(lx0, ct.xs[k]); ly0 = std::min(ly0, ct.ys[k]);
+                    lx1 = std::max(lx1, ct.xs[k]); ly1 = std::max(ly1, ct.ys[k]);
+                }
+        }
+    }
+    if (lx0 > lx1 || ly0 > ly1) return;
+    float fx0 = 1e9f, fy0 = 1e9f, fx1 = -1e9f, fy1 = -1e9f;
+    const float qx[4] = {lx0, lx1, lx0, lx1};
+    const float qy[4] = {ly0, ly0, ly1, ly1};
+    for (int k = 0; k < 4; ++k) {
+        float X, Y;
+        M.apply(qx[k], qy[k], X, Y);
+        fx0 = std::min(fx0, X); fy0 = std::min(fy0, Y);
+        fx1 = std::max(fx1, X); fy1 = std::max(fy1, Y);
+    }
+    if (fx0 > fx1 || fy0 > fy1) return;
+    const int bx0 = std::max(0, static_cast<int>(std::floor(fx0)) - 2);
+    const int by0 = std::max(0, static_cast<int>(std::floor(fy0)) - 2);
+    const int bx1 = std::min(W - 1, static_cast<int>(std::ceil(fx1)) + 2);
+    const int by1 = std::min(H - 1, static_cast<int>(std::ceil(fy1)) + 2);
+    if (bx0 > bx1 || by0 > by1) return;
+    // 累积缓冲按线程复用：每帧数千个字形，不能逐个分配。
+    static thread_local FillAccum accum;
+    FillAccum& acc = accum;
+    acc.begin(bx0, by0, bx1, by1);
+    Matrix Minv;
+    M.invert(Minv);
+    const int subs = aaYTextSamples();
+    for (std::size_t i = 0; i < shape.fillStyles.size(); ++i)
+        fillStyleOf(shape, i, M, Minv, p, buf, W, H, alpha, bm, &acc, subs);
+    acc.composite(buf, W, H);
+}
+
 // 软件光栅：用镂空描边逐字符填充文本框（颜色取自 EditText.color）。
 static void renderEditText(const EditText& et, const Matrix& world,
                            const std::map<std::uint16_t, std::shared_ptr<Character>>& dict,
@@ -1750,9 +1820,7 @@ static void renderEditText(const EditText& et, const Matrix& world,
     Paint p; p.kind = FillKind::Solid; p.solid = et.color;
     for (const auto& g : glyphs) {
         if (g.shape) {
-            Matrix Minv; g.matrix.invert(Minv);
-            for (std::size_t i = 0; i < g.shape->fillStyles.size(); ++i)
-                fillStyleOf(*g.shape, i, g.matrix, Minv, p, buf, W, H, alpha, BlendMode::Normal);
+            fillTextShape(*g.shape, g.matrix, p, buf, W, H, alpha, BlendMode::Normal);
         } else if (g.font) {
 #ifdef _WIN32
             const auto& dg = deviceGlyph(g.font->name, g.code, g.font->italic, g.font->bold);
@@ -2098,14 +2166,11 @@ public:
     void drawGlyph(const Shape& glyph, const Matrix& world, const Color& color,
                    const ColorTransform& cx, BlendMode blend, float alpha) override {
         if (!m_buf) return;
-        Matrix Minv;
-        world.invert(Minv);
         Paint p;
         p.kind = FillKind::Solid;
         p.solid = color;
         p.cx = cx;
-        for (std::size_t i = 0; i < glyph.fillStyles.size(); ++i)
-            fillStyleOf(glyph, i, world, Minv, p, m_buf, m_W, m_H, alpha, blend);
+        fillTextShape(glyph, world, p, m_buf, m_W, m_H, alpha, blend);
     }
 
     void drawEditText(const EditText& text, const Matrix& world, float alpha) override {
