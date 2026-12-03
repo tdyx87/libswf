@@ -1742,3 +1742,29 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
 - 本轮临时探针（SWF_GPU_EVENODD / SWF_MESH_DBG / SWF_GPU_NOFILTER / SWF_GPU_FXONLY /
   SWF_GPU_F0 / SWF_GPU_SKIPWHITE / SWF_CPU_FDBG / SWF_OBJF_DBG / SWF_GPU_LAYERDBG）已全部删除。
 
+## FIX-2026-040 补上 flash.system.Capabilities（本地化 SWF 依赖的宿主语言标签）
+
+### 问题
+- swf3.swf（Ambulance Madness）在真实 Flash 播放器里按系统语言显示内置简体中文文案；
+  本播放器运行时日志始终打印 `Unable to determine language, using 'English US'`，
+  标题屏/按钮/关卡说明全是英文，中文根本看不到。
+
+### 原因
+- 游戏内置的本地化管理器读 `flash.system.Capabilities.language` 选语言；
+  registerNativeClasses 从未注册 `flash.system.Capabilities`，取到 undefined 后只能回落 English US。
+
+### 修复
+- `src/Fvm.cpp`：新增 `hostLanguageTag()`（Windows 用 GetUserDefaultLocaleName，其它平台读 LANG），
+  注册 `flash.system.Capabilities`，language 取宿主系统区域标签（如 zh-CN），
+  并补齐 playerType/version/os/manufacturer/hasAudio/screenResolution 等常用字段。
+
+### 验证
+- swf3.swf 不带任何环境变量运行时，日志为 `Language Data Succesfully included`，
+  标题屏显示「开始游戏」「游戏说明」，底部为「记录高分榜和成就就在 game.com.cn」。
+- `ctest -C Release --output-on-failure`：25/25 通过。
+
+### 遗留（与 Flash 对照发现，本次未修）
+- 标题屏按钮的白色底板：SWF 里是白色实心形状 978（带 1px 描边），
+  与橙色渐变按钮 1567 相邻；Flash/Ruffle 中该白色形状被橙色渐变盖住，本实现画在其上，
+  因此按钮呈「白底板 + 右侧橙块 + 左对齐黑字」，与 Flash 的整块橙色渐变按钮不同。
+

@@ -22,8 +22,42 @@
 #include <unordered_set>
 #include <functional>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace swf {
 namespace fvm {
+
+// 宿主系统语言标签（BCP-47，如 zh-CN / en-US）。这是 flash.system.Capabilities.language
+// 的真实语义：本地化 SWF 用它挑选内置文案（swf3 等游戏缺这个类时只能回落 English US）。
+static std::string hostLanguageTag() {
+#ifdef _WIN32
+    wchar_t buf[LOCALE_NAME_MAX_LENGTH] = {};
+    if (GetUserDefaultLocaleName(buf, LOCALE_NAME_MAX_LENGTH) > 0) {
+        std::string tag;
+        for (const wchar_t* p = buf; *p; ++p)
+            if (*p > 0 && *p < 128) tag.push_back(static_cast<char>(*p));
+        if (!tag.empty()) return tag;
+    }
+    return "en-US";
+#else
+    const char* lang = std::getenv("LANG");
+    if (lang && *lang) {
+        std::string tag(lang);
+        if (auto dot = tag.find('.'); dot != std::string::npos) tag.resize(dot);
+        if (auto us = tag.find('_'); us != std::string::npos) tag[us] = '-';
+        return tag;
+    }
+    return "en-US";
+#endif
+}
 
 // 前置声明（定义见文件后部“鼠标输入”一节）：舞台像素 -> 对象局部像素坐标。
 static bool displayLocalPoint(const std::shared_ptr<DisplayObject>& d, const Movie& movie,
@@ -5977,6 +6011,26 @@ void Vm::registerNativeClasses() {
             };
             addMethod(cd, "attach", noop);
             addMethod(cd, "seek", noop);
+        }
+        // flash.system.Capabilities：真实播放器由宿主提供，本地化 SWF 用 language 挑选
+        // 内置文案（swf3 等游戏的标题屏/按钮文字就是按它选语言的），缺类则回落 English US。
+        {
+            auto c = mkClass("Capabilities", ObjKind::Generic);
+            auto sc = [&](const char* k, Value v) { c->props[k] = std::move(v); };
+            sc("language", Value::str(hostLanguageTag()));
+            sc("playerType", Value::str("StandAlone"));
+            sc("version", Value::str("WIN 32,0,0,0"));
+            sc("os", Value::str("Windows 10"));
+            sc("manufacturer", Value::str("swfparser"));
+            sc("isDebugger", Value::boolean(false));
+            sc("hasAudio", Value::boolean(true));
+            sc("hasAudioEncoder", Value::boolean(false));
+            sc("hasPrinting", Value::boolean(false));
+            sc("hasEmbeddedVideo", Value::boolean(true));
+            sc("screenResolutionX", Value::intg(1920));
+            sc("screenResolutionY", Value::intg(1080));
+            sc("pixelAspectRatio", Value::num(1.0));
+            globals_->props["flash.system.Capabilities"] = Value::object(c);
         }
         if (auto cd = classDefOf("SharedObject")) {
             globals_->props["flash.net.SharedObject"] = Value::object(classObj("SharedObject"));
