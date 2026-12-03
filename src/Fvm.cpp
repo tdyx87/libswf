@@ -6337,6 +6337,7 @@ void Vm::registerFlashApi() {
             bool removed = false;
             for (auto it = ch.begin(); it != ch.end(); ++it)
                 if (it->get() == a[0].obj->display.get()) {
+                    if ((*it)->depth >= 0) self->display->removedTimelineDepths.insert((*it)->depth);
                     ch.erase(it);
                     a[0].obj->display->parent.reset();   // Flash：移除后 parent 变为 null
                     removed = true;
@@ -6435,6 +6436,7 @@ void Vm::registerFlashApi() {
             auto& ch = self->display->children;
             if (i >= 0 && i < static_cast<int>(ch.size())) {
                 auto removed = ch[i];
+                if (removed && removed->depth >= 0) self->display->removedTimelineDepths.insert(removed->depth);
                 ch.erase(ch.begin() + i);
                 if (removed->parent == self->display) removed->parent.reset();
                 if (auto ow = removed->owner.lock()) return Value::object(ow);
@@ -6524,8 +6526,11 @@ void Vm::registerFlashApi() {
             if (lo < 0) lo = 0;
             if (hi > static_cast<int>(ch.size())) hi = static_cast<int>(ch.size());
             for (int k = lo; k < hi && k < static_cast<int>(ch.size()); ++k)
-                if (ch[static_cast<std::size_t>(k)]->parent == self->display)
+                if (ch[static_cast<std::size_t>(k)]->parent == self->display) {
+                    if (ch[static_cast<std::size_t>(k)]->depth >= 0)
+                        self->display->removedTimelineDepths.insert(ch[static_cast<std::size_t>(k)]->depth);
                     ch[static_cast<std::size_t>(k)]->parent.reset();
+                }
             if (lo < hi && lo < static_cast<int>(ch.size()))
                 ch.erase(ch.begin() + lo, ch.begin() + std::min(hi, static_cast<int>(ch.size())));
             return Value::undefined();
@@ -7462,6 +7467,12 @@ void Vm::applyTimelineFrame(const std::shared_ptr<DisplayObject>& d, int frameIn
     if (frameIndex >= static_cast<int>(frames->size()))
         frameIndex = static_cast<int>(frames->size()) - 1;
     const Frame& frame = (*frames)[frameIndex];
+    // 换帧时时间轴会重新执行该帧的 PlaceObject 记录，脚本此前移除的角色可能
+    // 被重新放置；同一帧内则保持“已移除”状态（Flash 的显示列表语义）。
+    if (d->lastTimelineFrame != frameIndex) {
+        d->removedTimelineDepths.clear();
+        d->lastTimelineFrame = frameIndex;
+    }
     if (std::getenv("SWF_TL_DBG") && d->characterId == 386) {
         static int _n = 0;
         if (_n < 50) {
@@ -7500,6 +7511,8 @@ void Vm::applyTimelineFrame(const std::shared_ptr<DisplayObject>& d, int frameIn
     std::vector<std::shared_ptr<DisplayObject>> out;
     for (const auto& di : frame.items) {
         const int depth = static_cast<int>(di.depth);
+        // 被脚本移除的时间轴子对象不再重建（见 removedTimelineDepths 注释）。
+        if (d->removedTimelineDepths.count(depth)) continue;
         std::shared_ptr<DisplayObject> child;
         auto e = existing.find(depth);
         if (e != existing.end() && e->second->characterId == di.characterId && di.characterId != 0) {

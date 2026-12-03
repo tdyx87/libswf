@@ -1768,3 +1768,39 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
   与橙色渐变按钮 1567 相邻；Flash/Ruffle 中该白色形状被橙色渐变盖住，本实现画在其上，
   因此按钮呈「白底板 + 右侧橙块 + 左对齐黑字」，与 Flash 的整块橙色渐变按钮不同。
 
+
+## FIX-2026-041 脚本移除的时间轴子对象被逐帧重建（swf3 标题屏按钮白底板盖住橙色渐变）
+
+### 问题
+- swf3.swf（Ambulance Madness）标题屏按钮与 Flash 不一致：本实现是「白色底板 + 右侧橙块 + 左对齐黑字」，
+  Ruffle/Flash 里是整块橙色渐变按钮。
+
+### 排查
+- 结构解析（独立解析 SWF 标签）：白色形状 978 与橙色渐变 1567 同属按钮精灵 1569，
+  渐变精灵 1568 在 depth=1，白色底板在 1203 内部（depth=4）。单看时间轴，白板确实后画。
+- 运行时显示树（SWF_AS_DUMP_TREE）显示 1203 的类为 `spill.localisation.LocalizedTextField`
+  （SymbolClass 绑定），该类构造时创建 TextFields2 文本子对象，并调用 `removeChildAt(0)`
+  把时间轴自带的白板底板移出显示列表——所以 Flash 里白板不存在，按钮只剩橙色渐变。
+
+### 原因
+- `Vm::applyTimelineFrame` 每帧按 PlaceObject 快照重建显示列表：被脚本 `removeChild/removeChildAt/
+  removeChildren` 移除的**时间轴子对象**（depth>=0）在下一帧又被重新创建，白底板因此“复活”。
+  Flash 语义：脚本移除的时间轴子对象在同一帧内保持移除，直到该时间轴换帧重新执行 PlaceObject。
+
+### 修复
+- `include/swf/Fvm.hpp`：DisplayObject 新增 `removedTimelineDepths`（被脚本移除的时间轴 depth）
+  与 `lastTimelineFrame`。
+- `src/Fvm.cpp`：
+  - `removeChild` / `removeChildAt` / `removeChildren` 在移除 depth>=0 的子对象时记录其 depth；
+  - `applyTimelineFrame` 跳过这些 depth 的重建；换帧（frameIndex 变化）时清空记录，
+    让新帧的 PlaceObject 记录重新放置角色。
+
+### 验证
+- 无任何环境变量运行 `swfparser.exe swf3.swf --play-game 735 _out`：
+  p_0734.png 中「开始游戏」「游戏说明」按钮为整块橙色渐变（设备框约 20,209–228,238），
+  与 Ruffle 0.8.0 的英文标题屏按钮一致；中文标题屏同样生效。
+- `ctest -C Release --output-on-failure`：25/25 通过。
+
+### 遗留（与 Flash 对照发现，本次未修）
+- 按钮文字仍为黑色、左对齐；Flash 里是白色文字带深色描边并居中（由 LocalizedTextField /
+  TextFieldFit 的文本格式、glow 滤镜与对齐设置决定），属于文本格式链路，另行处理。

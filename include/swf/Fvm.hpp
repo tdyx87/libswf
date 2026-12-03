@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -189,6 +190,12 @@ struct DisplayObject {
     std::uint16_t clipDepth = 0;   // PlaceObject 的裁剪深度；>0 表示自身是遮罩层（不绘制）
     float ratio = 0.0f;            // PlaceObject 的 Morph 插值比例（0..1）
     bool timelineBuilt = false;    // children 是否由时间轴帧内容构建（渲染时不再重复绘制整段精灵）
+    // 脚本 removeChild/removeChildAt/removeChildren 移除的时间轴子对象深度。
+    // Flash 语义：移除后时间轴不会在下一帧把它“复活”，直到该时间轴换帧重新
+    // 执行 PlaceObject。此前每帧重建显示列表都会把被脚本移除的底板重新创建，
+    // swf3 标题屏按钮的 LocalizedTextField 白色底板因此盖住了橙色渐变。
+    std::set<int> removedTimelineDepths;
+    int lastTimelineFrame = -1;     // 上次构建帧内容的帧号（换帧时清除上面记录的深度）
     bool timelineBuilding = false; // 正在构建帧内容（防止属性访问触发重入构建）
     // 脚本/时间轴变换优先级：脚本写过几何属性后，静止的 PlaceObject 记录
     // 不再每帧覆盖它；只有时间轴变换本身发生变化时才由时间轴重新接管。
