@@ -225,6 +225,15 @@ struct DisplayObject {
     std::string textFont;
     bool  hasText = false;
     std::vector<TextRun> textRuns;     // htmlText 解析结果（非空时按 run 绘制）
+    // TextField 运行时文本格式（defaultTextFormat / setTextFormat 应用的结果）。
+    // 纯文本路径按这些字段排版：align 决定行在文本域宽度内的水平位置。
+    int   textAlign = 0;               // 0=左 1=右 2=居中 3=两端对齐
+    bool  textBold = false, textItalic = false;
+    double textFieldW = 0.0, textFieldH = 0.0;   // TextField.width/height（px）；0=未设置
+    // 运行时 TextFormat 已应用：时间轴 DefineEditText 自带的字色/对齐/字号不再生效，
+    // 渲染改为按文本域状态重新排版（Flash 里 setTextFormat 覆盖 tag 初始格式）。
+    bool  textFormatSet = false;
+    double textLeftMargin = 0.0, textRightMargin = 0.0;
     std::string htmlSource;            // 原始 htmlText（styleSheet 后到时重新解析）
     BlendMode blend = BlendMode::Normal;   // 混合模式（PlaceObject3 blendMode）
     // PlaceObject3 FilterList。shared_ptr 让前向声明类型可用于不完整类型成员，

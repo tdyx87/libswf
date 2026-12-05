@@ -2540,10 +2540,19 @@ void renderItemIntoSink(IDisplayListSink& sink, const DisplayItem& item, const M
             sink.drawGlyph(*gs, gm, tg.color, cx, bm, alpha);
         }
     } else if (item.character->kind == Character::Kind::EditText && item.character->editText) {
-        // 文本框：运行时输入覆盖 InitialText
-        if (item.hasTextOverride) {
-            EditText et = *item.character->editText;   // 拷贝并替换文本
-            et.text = item.textOverride;
+        // 文本框：运行时写入的 text / TextFormat 覆盖 tag 的初始文本与格式。
+        // 排版仍走 tag 的文本域（bounds/边距/换行），因此位置与 Flash 一致。
+        if (item.hasTextOverride || item.hasTextFormat) {
+            EditText et = *item.character->editText;   // 拷贝并替换文本/格式
+            if (item.hasTextOverride) et.text = item.textOverride;
+            if (item.hasTextFormat) {
+                et.color = Color(static_cast<std::uint8_t>((item.tfColor >> 16) & 0xFF),
+                                 static_cast<std::uint8_t>((item.tfColor >> 8) & 0xFF),
+                                 static_cast<std::uint8_t>(item.tfColor & 0xFF),
+                                 static_cast<std::uint8_t>((item.tfColor >> 24) & 0xFF));
+                if (item.tfSize > 0) et.fontHeight = static_cast<std::uint16_t>(item.tfSize * 20);
+                if (item.tfAlign >= 0) { et.hasLayout = true; et.align = static_cast<std::uint8_t>(item.tfAlign); }
+            }
             sink.drawEditText(et, world, alpha);
         } else {
             sink.drawEditText(*item.character->editText, world, alpha);
@@ -3365,6 +3374,27 @@ void renderItemsWithClip(const std::vector<DisplayItem>& items, const Matrix& ro
     sink.endFrame();
 }
 
+// 运行时 TextField 没有显式 font（TextFormat 未给 font 字段）时，沿用其角色
+// DefineEditText 声明的字体：Flash 里 new TextField 只有默认字体，而时间轴上
+// 已存在的文本字段的初始格式来自 tag，setTextFormat 只覆盖它给出的字段。
+static const FontGlyphs* editTextFont(const fvm::DisplayObject& d, const Movie& movie) {
+    if (!d.characterId) return nullptr;
+    auto it = movie.characters.find(d.characterId);
+    if (it == movie.characters.end() || !it->second || !it->second->editText) return nullptr;
+    auto fit = movie.characters.find(it->second->editText->fontId);
+    if (fit != movie.characters.end() && fit->second && fit->second->font)
+        return fit->second->font.get();
+    return nullptr;
+}
+
+// 同上：tag 的设备字体类名（HasFontClass）。没有嵌入字体时据此回退到系统字体。
+static std::string editTextFontClass(const fvm::DisplayObject& d, const Movie& movie) {
+    if (!d.characterId) return std::string();
+    auto it = movie.characters.find(d.characterId);
+    if (it == movie.characters.end() || !it->second || !it->second->editText) return std::string();
+    return it->second->editText->fontClass;
+}
+
 // 栅格化运行时 TextField（AS3 设置的 .text）。复用已解码的字体字形轮廓，
 // 按字符码映射到字形，并以字号缩放（字形设计单位 em=1024）。
 static void renderDynamicText(const fvm::DisplayObject& d, const Matrix& world,
@@ -3377,8 +3407,12 @@ static void renderDynamicText(const fvm::DisplayObject& d, const Matrix& world,
             if (kv.second && kv.second->font && kv.second->font->name == d.textFont) {
                 fg = kv.second->font.get(); break;
             }
+    if (!fg) fg = editTextFont(d, movie);
     FontGlyphs deviceFont;
-    if (!fg) { deviceFont.name = d.textFont; fg = &deviceFont; }
+    if (!fg) {
+        deviceFont.name = d.textFont.empty() ? editTextFontClass(d, movie) : d.textFont;
+        fg = &deviceFont;
+    }
 
     // htmlText：按 run 自带样式逐字绘制（软件光栅路径）。
     if (!d.textRuns.empty()) {
@@ -3505,41 +3539,75 @@ static void renderDynamicText(const fvm::DisplayObject& d, const Matrix& world,
               static_cast<std::uint8_t>(d.textColor & 0xFF),
               static_cast<std::uint8_t>((d.textColor >> 24) & 0xFF));
     Paint p; p.kind = FillKind::Solid; p.solid = col;
-    float penX = 0.0f, penY = 0.0f;
-    std::uint32_t prev = 0;
-    for (std::uint32_t ch : utf8Codes(d.textData)) {
-        if (ch == '\r') continue;
-        if (ch == '\n') { penY += tm.lineH; penX = 0.0f; prev = 0; continue; }
-        int gi = -1;
-        const Shape* gs = nullptr;
-        auto it = fg->codeToGlyph.find(static_cast<int>(ch));
-        if (it != fg->codeToGlyph.end() && it->second >= 0 &&
-            it->second < static_cast<int>(fg->shapes.size())) {
-            gi = it->second;
-            gs = fg->shapes[static_cast<std::size_t>(gi)].get();
-        }
-        float deviceAdv = 0.0f;
+    // 先切行并测量每字前进量，再按 TextFormat 的 align 在文本域宽度内定位整行。
+    // Flash 的文本域宽度来自 TextField.width（px）；未设置时退化为内容宽度。
+    struct PChar { std::uint32_t code; const Shape* gs; float adv; };
+    std::vector<std::vector<PChar>> lines(1);
+    float fieldW = static_cast<float>(d.textFieldW) * 20.0f;
+    {
+        std::uint32_t prev = 0;
+        for (std::uint32_t ch : utf8Codes(d.textData)) {
+            if (ch == '\r') continue;
+            if (ch == '\n') { lines.emplace_back(); prev = 0; continue; }
+            int gi = -1;
+            const Shape* gs = nullptr;
+            auto it = fg->codeToGlyph.find(static_cast<int>(ch));
+            if (it != fg->codeToGlyph.end() && it->second >= 0 &&
+                it->second < static_cast<int>(fg->shapes.size())) {
+                gi = it->second;
+                gs = fg->shapes[static_cast<std::size_t>(gi)].get();
+            }
+            float deviceAdv = 0.0f;
 #ifdef _WIN32
-        if (!gs) deviceAdv = deviceGlyph(fg->name, ch, fg->italic, fg->bold).advanceEm;
+            if (!gs) deviceAdv = deviceGlyph(fg->name, ch, fg->italic, fg->bold).advanceEm;
 #endif
-        const float adv = glyphAdvanceTwips(*fg, gi, gs, deviceAdv, tm) +
-                          kerningUnits(*fg, prev, ch) * tm.scale;
-        const float gsScale = gs ? tm.scale : tm.deviceScale;
-        Matrix ms; ms.sx = gsScale; ms.sy = gsScale;
-        Matrix mt; mt.tx = penX; mt.ty = penY + tm.ascent;
-        Matrix gm = world.post(ms).post(mt);
-        Matrix Minv; gm.invert(Minv);
-        if (gs) {
-            for (std::size_t i = 0; i < gs->fillStyles.size(); ++i)
-                fillStyleOf(*gs, i, gm, Minv, p, buf, W, H, alpha, BlendMode::Normal);
-#ifdef _WIN32
-        } else {
-            const auto& dg = deviceGlyph(fg->name, ch, fg->italic, fg->bold);
-            if (dg.found) fillContours(dg.contours, gm, Minv, p, buf, W, H, alpha, BlendMode::Normal);
-#endif
+            // 嵌入字体若没有该 CJK 字形（中文本地化文本常按字符子集嵌入，缺失时为
+            // 占位 .notdef 方框），Flash 回退到系统（设备）字体：按 same-family 的
+            // GDI 轮廓渲染，而不是画出方框/豆腐块。
+            if (gs && ch >= 0x2E80u) gs = nullptr;
+            const float adv = glyphAdvanceTwips(*fg, gi, gs, deviceAdv, tm) +
+                              kerningUnits(*fg, prev, ch) * tm.scale;
+            lines.back().push_back({ ch, gs, adv });
+            prev = ch;
         }
-        penX += adv;
-        prev = ch;
+    }
+    float blockW = 0.0f;
+    for (const auto& ln : lines) {
+        float w = 0.0f;
+        for (const auto& c : ln) w += c.adv;
+        blockW = std::max(blockW, w);
+    }
+    if (fieldW <= 0.0f) fieldW = blockW;   // 未设置域宽：按内容宽度排版，对齐无位移
+    const float marginL = static_cast<float>(d.textLeftMargin) * 20.0f;
+    const float marginR = static_cast<float>(d.textRightMargin) * 20.0f;
+    float availW = fieldW - marginL - marginR;
+    if (availW < 0.0f) availW = 0.0f;
+    const int align = d.textAlign;
+    float penY = 0.0f;
+    for (const auto& ln : lines) {
+        float lineW = 0.0f;
+        for (const auto& c : ln) lineW += c.adv;
+        float penX = marginL;
+        if (align == 1) penX += availW - lineW;
+        else if (align == 2) penX += (availW - lineW) * 0.5f;
+        for (const auto& c : ln) {
+            const float gsScale = c.gs ? tm.scale : tm.deviceScale;
+            Matrix ms; ms.sx = gsScale; ms.sy = gsScale;
+            Matrix mt; mt.tx = penX; mt.ty = penY + tm.ascent;
+            Matrix gm = world.post(ms).post(mt);
+            Matrix Minv; gm.invert(Minv);
+            if (c.gs) {
+                for (std::size_t i = 0; i < c.gs->fillStyles.size(); ++i)
+                    fillStyleOf(*c.gs, i, gm, Minv, p, buf, W, H, alpha, BlendMode::Normal);
+#ifdef _WIN32
+            } else {
+                const auto& dg = deviceGlyph(fg->name, c.code, fg->italic, fg->bold);
+                if (dg.found) fillContours(dg.contours, gm, Minv, p, buf, W, H, alpha, BlendMode::Normal);
+#endif
+            }
+            penX += c.adv;
+        }
+        penY += tm.lineH;
     }
 }
 
@@ -4244,6 +4312,10 @@ std::uint64_t contentFingerprint(const fvm::DisplayObject& d) {
     fstr(h, d.textFont);
     h ^= static_cast<std::uint32_t>(d.hasTextOverride); h *= 1099511628211ull;
     fstr(h, d.textOverride);
+    // 运行时 TextFormat 覆盖与文本域宽度/对齐：任一变化都必须重新栅格化
+    h ^= static_cast<std::uint32_t>(d.textFormatSet); h *= 1099511628211ull;
+    h ^= static_cast<std::uint32_t>(d.textAlign); h *= 1099511628211ull;
+    f64le(h, d.textFieldW);
     return h;
 }
 
@@ -4676,11 +4748,10 @@ static void renderDisplayObjectImpl(const std::shared_ptr<fvm::DisplayObject>& d
     ownCx.mr = static_cast<float>(d->cxMr); ownCx.mg = static_cast<float>(d->cxMg);
     ownCx.mb = static_cast<float>(d->cxMb); ownCx.ma = 1.0f;
     ownCx.ar = static_cast<float>(d->cxAr); ownCx.ag = static_cast<float>(d->cxAg);
-    ownCx.ab = static_cast<float>(d->cxAb); ownCx.aa = 0.0f;
+    ownCx.ab = static_cast<float>(d->cxAb);
+    ownCx.aa = 0.0f;
     const ColorTransform cx = inheritedCx.post(ownCx);
     bool staticTextReplaced = false;
-
-
     // 时间轴帧内容已由 AVM2 重建为子显示对象（timelineBuilt）时，不再重复绘制整段精灵
     if (d->characterId && !d->timelineBuilt) {
         auto it = movie.characters.find(d->characterId);
@@ -4702,6 +4773,14 @@ static void renderDisplayObjectImpl(const std::shared_ptr<fvm::DisplayObject>& d
                 // 一层动态文本，静态初始文本（如进度条 "0%"）仍留在画面上，百分比不更新。
                 di.textOverride = d->textData;
                 di.hasTextOverride = true;
+                if (d->textFormatSet) {
+                    // 运行时 TextFormat 覆盖 tag 初始格式，但排版仍用 tag 的文本域
+                    // （bounds/边距/字体），位置与 Flash 一致。
+                    di.hasTextFormat = true;
+                    di.tfColor = d->textColor;
+                    di.tfSize = d->textSize;
+                    di.tfAlign = d->textAlign;
+                }
                 staticTextReplaced = true;
             }
             // MovieClip 用自己的 currentFrame（动画），其余用外层帧号
@@ -5091,6 +5170,10 @@ void sfpLegacyItem(std::uint64_t& h, const DisplayItem& it) {
     sfp32(h, static_cast<std::uint32_t>(it.rtPlaying));
     sfp32(h, static_cast<std::uint32_t>(it.hasTextOverride));
     sfstr(h, it.textOverride);
+    sfp32(h, static_cast<std::uint32_t>(it.hasTextFormat));
+    sfp32(h, it.tfColor);
+    sfp32(h, static_cast<std::uint32_t>(it.tfSize));
+    sfp32(h, static_cast<std::uint32_t>(it.tfAlign));
     sfp32(h, static_cast<std::uint32_t>(it.spInit) | (static_cast<std::uint32_t>(it.spStopped) << 1));
     sfp32(h, static_cast<std::uint32_t>(it.dynamic));
     sfstr(h, it.maskName);
@@ -5228,24 +5311,57 @@ static void renderPlainDynamicTextToSink(IDisplayListSink& sink, const fvm::Disp
     if (!d.textFont.empty())
         for (const auto& kv : movie.characters)
             if (kv.second && kv.second->font && kv.second->font->name == d.textFont) { fg = kv.second->font.get(); break; }
-    FontGlyphs deviceFont; if (!fg) { deviceFont.name = d.textFont; fg = &deviceFont; }
+    if (!fg) fg = editTextFont(d, movie);
+    FontGlyphs deviceFont; if (!fg) { deviceFont.name = d.textFont.empty() ? editTextFontClass(d, movie) : d.textFont; fg = &deviceFont; }
     const float fontHeight = static_cast<float>(d.textSize) * 20.0f;
     if (fontHeight <= 0.0f || d.textData.empty()) return;
     const TextMetrics tm = textMetrics(*fg, fontHeight);
     Color col((std::uint8_t)((d.textColor>>16)&0xFF),(std::uint8_t)((d.textColor>>8)&0xFF),(std::uint8_t)(d.textColor&0xFF),(std::uint8_t)((d.textColor>>24)&0xFF));
     ColorTransform noCx;
-    float penX=0.0f, penY=0.0f; std::uint32_t prev=0;
-    for (std::uint32_t ch : utf8Codes(d.textData)) {
-        if (ch == (std::uint32_t)'\r') continue;
-        if (ch == (std::uint32_t)'\n') { penY += tm.lineH; penX = 0.0f; prev = 0; continue; }
-        int gi=-1; const Shape* gs=nullptr;
-        auto it = fg->codeToGlyph.find((int)ch);
-        if (it != fg->codeToGlyph.end() && it->second >= 0 && it->second < (int)fg->shapes.size()) { gi = it->second; gs = fg->shapes[(size_t)gi].get(); }
-        float deviceAdv = 0.0f;
-        float adv = glyphAdvanceTwips(*fg, gi, gs, deviceAdv, tm) + kerningUnits(*fg, prev, ch) * tm.scale;
-        float gsScale = gs ? tm.scale : tm.deviceScale;
-        if (gs) { Matrix ms; ms.sx=gsScale; ms.sy=gsScale; Matrix mt; mt.tx=penX; mt.ty=penY+tm.ascent; Matrix gm = world.post(ms).post(mt); sink.drawGlyph(*gs, gm, col, noCx, BlendMode::Normal, alpha); }
-        penX += adv; prev = ch;
+    // 与软件光栅路径一致：先切行测量，再按 align 在文本域宽度内定位整行。
+    struct SChar { std::uint32_t code; const Shape* gs; float adv; };
+    std::vector<std::vector<SChar>> lines(1);
+    {
+        std::uint32_t prev = 0;
+        for (std::uint32_t ch : utf8Codes(d.textData)) {
+            if (ch == (std::uint32_t)'\r') continue;
+            if (ch == (std::uint32_t)'\n') { lines.emplace_back(); prev = 0; continue; }
+            int gi = -1; const Shape* gs = nullptr;
+            auto it = fg->codeToGlyph.find((int)ch);
+            if (it != fg->codeToGlyph.end() && it->second >= 0 && it->second < (int)fg->shapes.size()) { gi = it->second; gs = fg->shapes[(size_t)gi].get(); }
+            if (gs && ch >= 0x2E80u) gs = nullptr;   // CJK 缺失字形：回退设备字体
+            const float adv = glyphAdvanceTwips(*fg, gi, gs, 0.0f, tm) + kerningUnits(*fg, prev, ch) * tm.scale;
+            lines.back().push_back({ ch, gs, adv });
+            prev = ch;
+        }
+    }
+    float blockW = 0.0f;
+    for (const auto& ln : lines) { float w = 0.0f; for (const auto& c : ln) w += c.adv; blockW = std::max(blockW, w); }
+    float fieldW = static_cast<float>(d.textFieldW) * 20.0f;
+    if (fieldW <= 0.0f) fieldW = blockW;
+    const float marginL = static_cast<float>(d.textLeftMargin) * 20.0f;
+    const float marginR = static_cast<float>(d.textRightMargin) * 20.0f;
+    float availW = fieldW - marginL - marginR;
+    if (availW < 0.0f) availW = 0.0f;
+    const int align = d.textAlign;
+    float penY = 0.0f;
+    for (const auto& ln : lines) {
+        float lineW = 0.0f;
+        for (const auto& c : ln) lineW += c.adv;
+        float penX = marginL;
+        if (align == 1) penX += availW - lineW;
+        else if (align == 2) penX += (availW - lineW) * 0.5f;
+        for (const auto& c : ln) {
+            const float gsScale = c.gs ? tm.scale : tm.deviceScale;
+            if (c.gs) {
+                Matrix ms; ms.sx = gsScale; ms.sy = gsScale;
+                Matrix mt; mt.tx = penX; mt.ty = penY + tm.ascent;
+                Matrix gm = world.post(ms).post(mt);
+                sink.drawGlyph(*c.gs, gm, col, noCx, BlendMode::Normal, alpha);
+            }
+            penX += c.adv;
+        }
+        penY += tm.lineH;
     }
 }
 
@@ -5398,7 +5514,14 @@ static void renderRuntimeObjectImplToSink(IDisplayListSink& sink,
             di.buttonState = d->buttonState; di.ratio = d->ratio;
             di.matrix = Matrix{}; di.cxform = cx;
             if (d->hasTextOverride) { di.textOverride = d->textOverride; di.hasTextOverride = true; }
-            else if (d->hasText && !d->textData.empty() && it->second->kind == Character::Kind::EditText) { di.textOverride = d->textData; di.hasTextOverride = true; staticTextReplaced = true; }
+            else if (d->hasText && !d->textData.empty() && it->second->kind == Character::Kind::EditText) {
+                di.textOverride = d->textData; di.hasTextOverride = true;
+                if (d->textFormatSet) {
+                    di.hasTextFormat = true; di.tfColor = d->textColor;
+                    di.tfSize = d->textSize; di.tfAlign = d->textAlign;
+                }
+                staticTextReplaced = true;
+            }
             int fIdx = (d->kind == fvm::ObjKind::MovieClip && d->currentFrame > 0) ? d->currentFrame : frameIndex;
             bool prevRtClock = s_rtClockMode; s_rtClockMode = true;
             renderItemIntoSink(sink, di, world, dict, fIdx, a, d->blend, ColorTransform{});

@@ -2492,8 +2492,23 @@ static bool valueIsType(const Value& v, const std::shared_ptr<Object>& t) {
 // 对象是否声明了某属性（动态属性 / slot / 类实例成员 / 类静态成员）。
 // findproperty/findpropstrict 需要按 trait 声明判断作用域对象，不能只看动态属性，
 // 否则静态字段初始化会被错写到全局域。
+// DisplayObject 的内建可写属性（本 VM 在 Vm::setProperty 里按显示对象语义处理，
+// 不是 ABC trait，也不在原生类成员表里）。AS3 里它们确实属于实例：方法体里不带
+// this 的 `filters = [...]` 经 findproperty 应绑定到作用域上的那个显示对象；漏掉
+// 这一步会兜底到全局对象，滤镜永远到不了显示列表。
+static bool isDisplayBuiltinProperty(const std::string& name) {
+    static const char* kProps[] = {
+        "filters", "blendMode", "mask", "cacheAsBitmap", "mouseEnabled", "mouseChildren",
+        "visible", "alpha", "x", "y", "scaleX", "scaleY", "rotation", "name",
+        "width", "height", "text", "htmlText", "textColor", "defaultTextFormat",
+    };
+    for (const char* p : kProps) if (name == p) return true;
+    return false;
+}
+
 static bool declaresProperty(const std::shared_ptr<Object>& o, const std::string& name) {
     if (!o) return false;
+    if (o->display && isDisplayBuiltinProperty(name)) return true;
     if (o->props.count(name) || o->slots.count(name)) return true;
     for (auto c = o->cls; c; c = c->superClass)
         for (const auto& m : c->instanceMembers) if (m.name == name) return true;
@@ -3189,6 +3204,39 @@ Value Vm::callSuperMethod(const std::shared_ptr<Object>& obj, const std::string&
     return Value::undefined();
 }
 
+// 把 AS3 flash.text.TextFormat 上的格式应用到运行时 TextField 的排版状态。
+// TextFormat 是动态对象：属性可能来自构造函数实参（见 TextFormat 的 ctor），
+// 也可能逐个赋值；Flash 语义是只覆盖格式对象中非 null 的字段，其余保持原值。
+static void applyTextFormatToDisplay(DisplayObject& d, const std::shared_ptr<Object>& fmt) {
+    if (!fmt) return;
+    d.textFormatSet = true;
+    auto get = [&fmt](const char* k) -> const Value* {
+        auto it = fmt->props.find(k);
+        return (it == fmt->props.end() || it->second.isNullOrUndef()) ? nullptr : &it->second;
+    };
+    if (const Value* c = get("color"))
+        d.textColor = 0xFF000000u | (static_cast<std::uint32_t>(c->toUInt()) & 0xFFFFFFu);
+    if (const Value* s = get("size")) {
+        const int sz = s->toInt();
+        if (sz > 0) d.textSize = sz;
+    }
+    if (const Value* f = get("font")) {
+        const std::string fn = f->toString();
+        if (!fn.empty()) d.textFont = fn;
+    }
+    if (const Value* b = get("bold")) d.textBold = b->toBool();
+    if (const Value* i = get("italic")) d.textItalic = i->toBool();
+    if (const Value* a = get("align")) {
+        const std::string s = a->toString();
+        if (s == "right") d.textAlign = 1;
+        else if (s == "center") d.textAlign = 2;
+        else if (s == "justify") d.textAlign = 3;
+        else if (s == "left") d.textAlign = 0;
+    }
+    if (const Value* m = get("leftMargin")) d.textLeftMargin = m->toNumber();
+    if (const Value* m = get("rightMargin")) d.textRightMargin = m->toNumber();
+}
+
 void Vm::setProperty(std::shared_ptr<Object> obj, const std::string& name, const Value& v) {
     if (!obj) return;
     // applicationDomain.domainMemory = ByteArray：Alchemy 的 li*/si*/lf*/sf*
@@ -3365,16 +3413,15 @@ void Vm::setProperty(std::shared_ptr<Object> obj, const std::string& name, const
             obj->props[name] = v; return;
         }
         if (name == "defaultTextFormat" || name == "setTextFormat") {
-            // 从 TextFormat 对象读取 size / color / font
-            if (v.kind == VKind::Object && v.obj) {
-                auto fmt = v.obj;
-                auto ps = fmt->props.find("size");
-                if (ps != fmt->props.end()) obj->display->textSize = ps->second.toInt();
-                auto pc = fmt->props.find("color");
-                if (pc != fmt->props.end()) obj->display->textColor = static_cast<uint32_t>(pc->second.toUInt());
-                auto pf = fmt->props.find("font");
-                if (pf != fmt->props.end()) obj->display->textFont = pf->second.toString();
-            }
+            if (v.kind == VKind::Object) applyTextFormatToDisplay(*obj->display, v.obj);
+            obj->props[name] = v; return;
+        }
+        // TextField.width/height：文本域的排版宽度（Flash 里同时会改缩放，这里只
+        // 记录域尺寸供对齐排版用；内容包围盒 getter 仍按 displayLocalBounds）。
+        if (obj->display->kind == ObjKind::TextField && (name == "width" || name == "height")) {
+            const double val = v.toNumber();
+            if (name == "width") obj->display->textFieldW = val;
+            else obj->display->textFieldH = val;
             obj->props[name] = v; return;
         }
         if (name == "blendMode" && obj->display) {
@@ -5726,6 +5773,23 @@ void Vm::registerNativeClasses() {
                 return Value::undefined(); });
         }
 
+        // ---- flash.text.TextFormat 构造函数 ----
+        // AS3 签名：TextFormat(font, size, color, bold, italic, underline, url, target,
+        // align, leftMargin, rightMargin, indent, leading)。此前 TextFormat 只是空壳
+        // Generic 类，构造实参全部丢弃，`new TextFormat(null, 16, 0xFFFFFF, ...)` 的
+        // 白色/字号因此丢失。
+        if (auto cd = classDefOf("TextFormat")) {
+            cd->ctor = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+                if (!self) return Value::undefined();
+                static const char* names[] = {"font", "size", "color", "bold", "italic", "underline",
+                                              "url", "target", "align", "leftMargin", "rightMargin",
+                                              "indent", "leading"};
+                for (std::size_t i = 0; i < a.size() && i < 13; ++i)
+                    if (!a[i].isNullOrUndef()) self->props[names[i]] = a[i];
+                return Value::undefined();
+            };
+        }
+
         // ---- flash.filters：GlowFilter / BlurFilter / DropShadowFilter /
         //      ColorMatrixFilter ----
         // 换装道具的悬停效果是 `curOB.filters = [new GlowFilter(0xFFFFFF,1,10,10)]`
@@ -5739,10 +5803,11 @@ void Vm::registerNativeClasses() {
             struct FSpec { const char* name; std::vector<FParam> params; };
             const FSpec specs[] = {
                 {"GlowFilter", {{"color", 0xFF0000}, {"alpha", 1.0}, {"blurX", 6.0}, {"blurY", 6.0},
-                                {"strength", 2.0}, {"inner", 0}, {"knockout", 0}, {"expanded", 0}}},
+                                {"strength", 2.0}, {"quality", 1}, {"inner", 0}, {"knockout", 0},
+                                {"expanded", 0}}},
                 {"BlurFilter", {{"blurX", 4.0}, {"blurY", 4.0}, {"quality", 1}}},
                 {"DropShadowFilter", {{"distance", 4.0}, {"angle", 45.0}, {"color", 0}, {"alpha", 1.0},
-                                      {"blurX", 4.0}, {"blurY", 4.0}, {"strength", 1.0},
+                                      {"blurX", 4.0}, {"blurY", 4.0}, {"strength", 1.0}, {"quality", 1},
                                       {"inner", 0}, {"knockout", 0}, {"hideObject", 0}}},
                 {"ColorMatrixFilter", {{"matrix", 0}}},
             };
@@ -6570,6 +6635,19 @@ void Vm::registerFlashApi() {
                 return Value::num(d.alpha);
             };
             cd->instanceMembers.push_back(gm);
+        }
+        // setTextFormat(format[, beginIndex, endIndex])：AS3 TextField 的文本格式入口。
+        // 此前完全没有注册，标题屏 LocalizedTextField 每次排版都调用它，却落入未实现
+        // 方法分支——白色/居中的 TextFormat 从未生效（表现为黑字、左对齐）。本引擎按
+        // 整域文本排版，忽略可选的区间参数（用在单个字段上语义相同）。
+        if (k == ObjKind::TextField) {
+            Member stf; stf.kind = Member::Method; stf.name = "setTextFormat";
+            stf.native = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+                if (!self || !self->display || a.empty() || a[0].kind != VKind::Object) return Value::undefined();
+                applyTextFormatToDisplay(*self->display, a[0].obj);
+                return Value::undefined();
+            };
+            cd->instanceMembers.push_back(stf);
         }
         // width/height：对象局部坐标系下内容的包围盒尺寸（Flash 语义）。
         // 下拉框（CountriesBox.setPop）用它们计算弹出列表的网格尺寸与偏移，

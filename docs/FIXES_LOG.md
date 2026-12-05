@@ -1804,3 +1804,43 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
 ### 遗留（与 Flash 对照发现，本次未修）
 - 按钮文字仍为黑色、左对齐；Flash 里是白色文字带深色描边并居中（由 LocalizedTextField /
   TextFieldFit 的文本格式、glow 滤镜与对齐设置决定），属于文本格式链路，另行处理。
+
+## FIX-2026-042 标题屏按钮文字恢复 Flash 的白色/居中带光晕（并将 GlowFilter 参数对齐 AS3）
+
+### 问题
+- swf3 标题屏按钮（精灵 1569，文案由 `spill.localisation.LocalizedTextField` 动态写入）
+  只显示整块橙色渐变，没有文字；与 Ruffle 0.8.0 对照，Flash 里是居中、带白色光晕的文字。
+
+### 排查
+- 运行期 `TextField.setTextFormat` / `defaultTextFormat` 赋值此前只存进通用 props，
+  渲染器不读取：`flash.text.TextFormat` 也只是空壳类，构造实参（color/size/bold/align）全部丢弃。
+- 标题屏实例（cid 1203）每帧调用 `setTextFormat(format)`，格式为 size 30/31、bold、align=center；
+  该格式一直被忽略，动态文本只能用默认 12px 左对齐。
+- 恢复文字后与 Ruffle 逐像素对照，发现文字又被整片染白：1203 的滤镜是白色 GlowFilter、
+  strength=50、blur=3px，本应是文字外侧的白色光晕，却按“内发光”渲染。
+- 根因是滤镜构造函数实参错位：AS3 GlowFilter 签名为
+  `(color, alpha, blurX, blurY, strength, quality, inner, knockout, expanded)`，
+  原实现漏掉 `quality`，于是实参里的 `quality=1` 落进了 `inner`。DropShadowFilter 同样缺少
+  `quality`，其后的 `inner/knockout/hideObject` 随之整体位移。
+
+### 修复
+- `include/swf/Fvm.hpp`：DisplayObject 新增 `textAlign/textBold/textItalic`、
+  `textFieldW/H`、`textLeftMargin/RightMargin`、`textFormatSet`。
+- `src/Fvm.cpp`：
+  - 新增 `applyTextFormatToDisplay()`：把 TextFormat 的 color/size/font/bold/italic/align/
+    leftMargin/rightMargin 同步到显示对象；`setTextFormat`、`defaultTextFormat` 与 TextField
+    `width/height` 都走这里；
+  - 实现 `flash.text.TextFormat` 构造函数（按 AS3 位置参数映射）；
+  - `declaresProperty` 补显示对象内建可写属性（filters/blendMode/mask/visible/alpha/x/y/
+    textColor/defaultTextFormat 等），避免方法体内不带 this 的 `filters = [...]` 经
+    findproperty 绑定到 `$global`；
+  - GlowFilter / DropShadowFilter 构造参数补上 AS3 的 `quality`，恢复 inner/knockout 的正确位置。
+- `src/Render.cpp`：运行时文本覆盖仍走 tag 的 DefineEditText 排版（位置/边距/换行与 Flash 一致），
+  仅替换文本、颜色、字号与对齐；运行时 TextField 未指定字体时沿用 tag 字体，嵌入字体缺 CJK
+  字形时回退设备字体，避免方框；DisplayItem 指纹与缓存哈希加入新字段。
+
+### 验证
+- 无环境变量运行 `swfparser.exe swf3.swf --play-game 735 _out`：p_0734.png 中按钮为橙色渐变，
+  「开始游戏」「游戏说明」水平居中，文字为橄榄色核心 + 白色外光晕，配色/位置与 Ruffle 0.8.0
+  的标题屏按钮一致（按钮区域主色统计：橙 255,102,0 / 文字 108,111,52 / 光晕 255,255,255）。
+- `ctest -C Release --output-on-failure`：25/25 通过。

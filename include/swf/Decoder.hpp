@@ -231,6 +231,12 @@ struct DisplayItem {
     // EditText 运行时文本（输入框编辑后覆盖 InitialText）
     std::string textOverride;
     bool hasTextOverride = false;
+    // 运行时 TextFormat 覆盖（TextField.setTextFormat/defaultTextFormat）：由显示对象
+    // 携带到 tag 的 DefineEditText 排版里，字色/字号/对齐按覆盖值画。
+    bool hasTextFormat = false;
+    std::uint32_t tfColor = 0xFF000000;
+    int tfSize = 0;                    // px；0 = 用 tag 的字号
+    int tfAlign = -1;                  // 0/1/2/3；-1 = 用 tag 的对齐
     // Sprite 内部时间轴：实例化时执行该精灵第 1 帧脚本（Flash 语义）。若脚本调用 stop()
     // （常见于被 /:busy、/:stick 等变量"开关"的效果精灵），精灵应停在首帧不外播；
     // 否则沿用按放置帧对齐的自动推进。
