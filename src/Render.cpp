@@ -2194,6 +2194,28 @@ public:
         }
     }
 
+    // 运行时 BitmapData：直接用指针绘制（地图帧每帧会被它的上百个
+    // 16×16 子位图引用，拷贝整块像素开销太大）。
+    void drawRuntimeBitmap(const std::uint8_t* rgba, int width, int height, double scale,
+                           const Matrix& world, const ColorTransform& cx,
+                           BlendMode blend, float alpha) override {
+        if (!m_buf || !rgba || width <= 0 || height <= 0 || !(scale > 0)) return;
+        const float inv = static_cast<float>(1.0 / scale);
+        for (int j = 0; j < height; ++j) {
+            for (int i = 0; i < width; ++i) {
+                const std::uint8_t* p4 = rgba + (static_cast<std::size_t>(j) * width + i) * 4;
+                if (p4[3] == 0) continue;
+                float lx = static_cast<float>(i * 20) * inv;
+                float ly = static_cast<float>(j * 20) * inv;
+                float dx, dy; world.apply(lx, ly, dx, dy);
+                int px = static_cast<int>(std::round(dx)), py = static_cast<int>(std::round(dy));
+                Color col = cx.apply(Color(p4[0], p4[1], p4[2], p4[3]));
+                col.a = clampU8(static_cast<int>(col.a * alpha + 0.5f));
+                plot(m_buf, m_W, m_H, px, py, col, blend);
+            }
+        }
+    }
+
     void pushMask(const std::vector<MaskShape>& masks) override {
         auto frame = std::make_unique<MaskFrame>();
         frame->parent = m_buf;
@@ -4752,6 +4774,29 @@ static void renderDisplayObjectImpl(const std::shared_ptr<fvm::DisplayObject>& d
     ownCx.aa = 0.0f;
     const ColorTransform cx = inheritedCx.post(ownCx);
     bool staticTextReplaced = false;
+    // 运行时 BitmapData（AS3 动态位图）：把像素按 world 变换直接写入软件缓冲。
+    // 地图由 MapData 画进 BitmapData 后切成 22×22 的 Bitmap 铺到屏幕上，
+    // 此前这条路径完全没有实现，所以进入游戏后只有灰底。
+    if (d->bdPixels && d->bdW > 0 && d->bdH > 0 && !d->bdPixels->empty()) {
+        const auto& pxs = *d->bdPixels;
+        const double sc = d->bdScale > 0 ? d->bdScale : 1.0;
+        const int pw = static_cast<int>(std::lround(d->bdW * sc));
+        const int ph = static_cast<int>(std::lround(d->bdH * sc));
+        const float inv = static_cast<float>(1.0 / sc);
+        for (int j = 0; j < ph; ++j) {
+            for (int i = 0; i < pw; ++i) {
+                const std::size_t o4 = (static_cast<std::size_t>(j) * pw + i) * 4;
+                if (o4 + 3 >= pxs.size() || !pxs[o4 + 3]) continue;
+                float lx = static_cast<float>(i * 20) * inv, ly = static_cast<float>(j * 20) * inv;
+                float dx, dy; world.apply(lx, ly, dx, dy);
+                const int X = static_cast<int>(std::round(dx));
+                const int Y = static_cast<int>(std::round(dy));
+                Color col = cx.apply(Color(pxs[o4], pxs[o4 + 1], pxs[o4 + 2], pxs[o4 + 3]));
+                col.a = clampU8(static_cast<int>(col.a * a + 0.5f));
+                plot(buf, W, H, X, Y, col, d->blend);
+            }
+        }
+    }
     // 时间轴帧内容已由 AVM2 重建为子显示对象（timelineBuilt）时，不再重复绘制整段精灵
     if (d->characterId && !d->timelineBuilt) {
         auto it = movie.characters.find(d->characterId);
@@ -5504,6 +5549,12 @@ static void renderRuntimeObjectImplToSink(IDisplayListSink& sink,
     ownCx.mr=(float)d->cxMr; ownCx.mg=(float)d->cxMg; ownCx.mb=(float)d->cxMb; ownCx.ma=1.0f;
     ownCx.ar=(float)d->cxAr; ownCx.ag=(float)d->cxAg; ownCx.ab=(float)d->cxAb; ownCx.aa=0.0f;
     const ColorTransform cx = inheritedCx.post(ownCx);
+    // 运行时 BitmapData（AS3 动态位图）：自身像素即内容，
+    // 不再按 characterId 取帧。
+    if (d->bdPixels && d->bdW > 0 && d->bdH > 0 && !d->bdPixels->empty()) {
+        sink.drawRuntimeBitmap(d->bdPixels->data(), d->bdW, d->bdH, d->bdScale,
+                               world, cx, d->blend, a);
+    }
     bool staticTextReplaced = false;
     if (d->characterId && !d->timelineBuilt) {
         auto it = movie.characters.find(d->characterId);

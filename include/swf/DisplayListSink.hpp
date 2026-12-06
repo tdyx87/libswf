@@ -84,6 +84,22 @@ public:
     virtual void drawBitmap(const Bitmap& bitmap, const Matrix& world,
                             const ColorTransform& cx, BlendMode blend, float alpha) = 0;
 
+    // 运行时 BitmapData 像素（不属于 SWF 字典位图）。scale 为缓冲相对
+    // 逻辑尺寸的缩放（>0）；默认实现复制成 Bitmap 后转 drawBitmap。
+    virtual void drawRuntimeBitmap(const std::uint8_t* rgba, int width, int height,
+                                   double scale, const Matrix& world,
+                                   const ColorTransform& cx, BlendMode blend, float alpha) {
+        if (!rgba || width <= 0 || height <= 0 || !(scale > 0)) return;
+        Bitmap bmp; bmp.width = width; bmp.height = height;
+        bmp.rgba.assign(rgba, rgba + static_cast<std::size_t>(width) * height * 4);
+        Matrix m = world;
+        if (scale != 1.0) {
+            const float inv = static_cast<float>(1.0 / scale);
+            m.sx *= inv; m.sy *= inv; m.r0 *= inv; m.r1 *= inv;
+        }
+        drawBitmap(bmp, m, cx, blend, alpha);
+    }
+
     // clipDepth 裁剪组：期间的绘制被 masks 的并集裁剪。
     virtual void pushMask(const std::vector<MaskShape>& masks) = 0;
     virtual void popMask() = 0;

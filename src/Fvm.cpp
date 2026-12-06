@@ -180,6 +180,7 @@ static bool valueIsType(const Value& v, const std::shared_ptr<Object>& t);
 static bool declaresProperty(const std::shared_ptr<Object>& o, const std::string& name);
 static std::shared_ptr<Object> staticVarWriteTarget(const std::shared_ptr<Object>& o, const std::string& name);
 static bool g_traceOpsActive = false;   // SWF_AS_OPS 命中时的 opcode 轨迹开关（callstatic 处理器在文件前部需要）
+static uint32_t g_dbgCurMi = 0;         // SWF_BM_DBG 调试：当前正在执行的 methodIndex
 // SWF_ADD_CALLER 用的 AS3 调用栈（exec 入口压栈、RAII 出栈），只存 methodIndex；
 // 必须声明在文件前部：addEventListener 原生回调（48xx 行）也要读它。
 static std::vector<uint32_t> g_callStack_;
@@ -2619,6 +2620,8 @@ Value Vm::constructObject(const Value& cls, const std::vector<Value>& cargs) {
             else if (cname == "Sprite" || cname == "flash.display.Sprite") ok = ObjKind::Sprite;
             else if (cname == "MovieClip" || cname == "flash.display.MovieClip") ok = ObjKind::MovieClip;
             else if (cname == "TextField") ok = ObjKind::TextField;
+            else if (cname == "BitmapData") ok = ObjKind::BitmapData;
+            else if (cname == "Bitmap") ok = ObjKind::Bitmap;
             else if (cname == "Timer") ok = ObjKind::Timer;
             // AS3 类：按继承链判断是否为显示对象（否则 MovieClip 子类拿不到 timeline，
             // 嵌套动画与 addFrameScript 都不会推进）
@@ -2818,8 +2821,10 @@ std::shared_ptr<ClassDef> Vm::buildClass(int instanceIndex) {
          cd->name.find("preloading") != std::string::npos || cd->name.find("Service") != std::string::npos ||
          cd->name == "com.wisp.webgame.API" || cd->name == "GameMain")) ||
         (clsFilter && cd->name.find(clsFilter) != std::string::npos)) {
-        std::fprintf(stderr, "[as] class %s static=%zu idx=%d super=%d\n", cd->name.c_str(),
-                     cd->staticMembers.size(), instanceIndex, cd->superInstanceIndex);
+        std::fprintf(stderr, "[as] class %s static=%zu idx=%d super=%d superName=%s co=%p cd=%p\n",
+                     cd->name.c_str(), cd->staticMembers.size(), instanceIndex, cd->superInstanceIndex,
+                     cd->superClass ? cd->superClass->name.c_str() : "-",
+                     (void*)cd->classObject.get(), (void*)cd.get());
         for (const auto& m : cd->staticMembers)
             std::fprintf(stderr, "   static %s kind=%d mi=%u body=%d mname=%s\n", m.name.c_str(), m.kind, m.methodIndex,
                          (m.methodIndex < abc_.methods.size()) ? abc_.methods[m.methodIndex].bodyIndex : -1,
@@ -2842,6 +2847,17 @@ void Vm::ensureClassInit(std::shared_ptr<ClassDef> cd, std::shared_ptr<Object> c
         if (bi >= 0 && bi < static_cast<int>(abc_.methodBodies.size()))
             exec(abc_.methodBodies[bi], {}, classObj);
     }
+    if (std::getenv("SWF_BM_DBG") && cd->name.find("MapData") != std::string::npos) {
+        std::fprintf(stderr, "[bm] cinit %s done co=%p props=%zu staticslot=%d\n",
+                     cd->name.c_str(), (void*)classObj.get(),
+                     classObj ? classObj->props.size() : 0,
+                     classObj ? (int)classObj->props.count("BigMap_static") : -1);
+        if (classObj) for (const char* k : {"boxW", "boxH", "bigMap_width", "bigMap_height",
+                                            "view_totalW", "view_totalH", "centerX", "centerY"}) {
+            auto it2 = classObj->props.find(k);
+            std::fprintf(stderr, "[bm]   %s=%s\n", k, it2 == classObj->props.end() ? "<none>" : it2->second.toString().c_str());
+        }
+    }
 }
 
 // ---- 属性访问（含类成员链与 getter/setter）----
@@ -2850,6 +2866,16 @@ Value Vm::getProperty(std::shared_ptr<Object> obj, const std::string& name) {
 }
 Value Vm::getPropertyImpl(std::shared_ptr<Object> obj, const std::string& name) {
     if (!obj) return Value::undefined();
+    if (std::getenv("SWF_BM_DBG") && name.find("BigMap") != std::string::npos) {
+        std::fprintf(stderr, "[bm] get %s on %s kind=%d has=%d\n", name.c_str(), obj->className.c_str(),
+                     (int)obj->kind, (int)obj->props.count(name));
+        for (auto c = obj->classDef; c; c = c->superClass) {
+            bool hasStatic = false;
+            for (const auto& m : c->staticMembers) if (m.name == name) hasStatic = true;
+            std::fprintf(stderr, "[bm]   chain %s hasStatic=%d co=%d\n", c->name.c_str(),
+                         (int)hasStatic, (int)(bool)c->classObject);
+        }
+    }
     // 类对象首次使用时才执行静态初始化（保证依赖的其他类已定义）
     if (obj->kind == ObjKind::Class && obj->classDef) ensureClassInit(obj->classDef, obj);
     // 1) 动态属性
@@ -3239,6 +3265,13 @@ static void applyTextFormatToDisplay(DisplayObject& d, const std::shared_ptr<Obj
 
 void Vm::setProperty(std::shared_ptr<Object> obj, const std::string& name, const Value& v) {
     if (!obj) return;
+    if (std::getenv("SWF_BM_DBG") && name.find("BigMap") != std::string::npos) {
+        std::fprintf(stderr, "[bm] set %s=%s on %s kind=%d mi=%u mname=%s\n", name.c_str(), v.toString().c_str(),
+                     obj->className.c_str(), (int)obj->kind, g_dbgCurMi,
+                     (g_dbgCurMi < abc_.methods.size()) ? abc_.methods[g_dbgCurMi].name.c_str() : "?");
+        for (auto c = obj->classDef; c; c = c->superClass)
+            std::fprintf(stderr, "[bm]   setchain %s\n", c->name.c_str());
+    }
     // applicationDomain.domainMemory = ByteArray：Alchemy 的 li*/si*/lf*/sf*
     // 直接读写这个 ByteArray 的字节缓冲，两者必须共享同一块存储。
     if (name == "domainMemory" && v.kind == VKind::Object && v.obj) {
@@ -3470,6 +3503,21 @@ void Vm::setProperty(std::shared_ptr<Object> obj, const std::string& name, const
                 obj->slots[name] = v; found = true; break;
             }
         if (found) break;
+    }
+    // 静态 var 归属声明类：通过子类类对象写父类声明的静态字段时，值必须落到
+    // 声明类的规范类对象上（与 getProperty 的取值路径一致）。否则
+    // `Subclass.Stat = x` 会写进子类对象，`Base.Stat` 读回 undefined ——
+    // swf3 游戏场景 `bigMap = Loading.BigMap_static` 因此得到 undefined，
+    // 大地图从未挂进显示列表，游戏内只剩灰底与 HUD。
+    if (obj->kind == ObjKind::Class && obj->classDef) {
+        for (auto c = obj->classDef->superClass; c; c = c->superClass) {
+            bool declared = false;
+            for (const auto& m : c->staticMembers)
+                if (m.name == name) { declared = true; break; }
+            if (!declared) continue;
+            if (c->classObject) { c->classObject->props[name] = v; return; }
+            break;
+        }
     }
     obj->props[name] = v;
 }
@@ -4895,10 +4943,182 @@ void Vm::registerNativeClasses() {
         }
     }
 
+    // ---- BitmapData / Bitmap：AS3 运行时位图 ----
+    // swf3 的大地图完全由 MapData 画进 BitmapData（`bmd.draw(bigMap)`），再
+    // copyPixels 成 16×16 的 Bitmap 铺到屏幕上；小地图同理。此前这两个类只是
+    // 空壳（没有 draw/copyPixels），Bitmap 也不是显示对象，于是进入游戏后
+    // 地图与小地图全空白，只剩 HUD 与治疗面板。
+    {
+        auto c = mkClass("BitmapData", ObjKind::BitmapData);
+        auto cd = c->classDef;
+        cd->ctor = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+            if (!self) return Value::undefined();
+            int w = a.size() > 0 ? a[0].toInt() : 0;
+            int h = a.size() > 1 ? a[1].toInt() : 0;
+            if (w < 0) w = 0;
+            if (h < 0) h = 0;
+            const bool transparent = a.size() > 2 ? a[2].toBool() : true;
+            const std::uint32_t fill = a.size() > 3 ? a[3].toUInt() : 0xFFFFFFFFu;
+            // 超大位图按比例降采样：地表块按 2200×2200 分配，全分辨率保存会占 GB 级内存。
+            const double kMaxPixels = 2.0e6;
+            double scale = 1.0;
+            if (w > 0 && h > 0 && static_cast<double>(w) * h > kMaxPixels)
+                scale = std::sqrt(kMaxPixels / (static_cast<double>(w) * h));
+            const int pw = static_cast<int>(std::lround(w * scale));
+            const int ph = static_cast<int>(std::lround(h * scale));
+            self->bdW = w; self->bdH = h;
+            self->bdScale = (w > 0 && pw > 0) ? static_cast<double>(pw) / w : 1.0;
+            self->bdPixels = std::make_shared<std::vector<std::uint8_t>>(
+                static_cast<std::size_t>(pw) * static_cast<std::size_t>(ph) * 4, 0);
+            self->props["width"] = Value::intg(w);
+            self->props["height"] = Value::intg(h);
+            self->props["transparent"] = Value::boolean(transparent);
+            if (!transparent) {
+                const std::uint8_t r = static_cast<std::uint8_t>((fill >> 16) & 0xFF);
+                const std::uint8_t g = static_cast<std::uint8_t>((fill >> 8) & 0xFF);
+                const std::uint8_t b = static_cast<std::uint8_t>(fill & 0xFF);
+                auto& px = *self->bdPixels;
+                for (std::size_t i = 0; i + 3 < px.size(); i += 4) {
+                    px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 0xFF;
+                }
+            }
+            return Value::undefined();
+        };
+        {
+            // draw(source)：按 Flash 语义以源对象原点为 (0,0)、1 单位 = 1 像素绘制。
+            Member m; m.kind = Member::Method; m.name = "draw";
+            m.native = [this](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+                if (!self || !self->bdPixels || self->bdW <= 0 || self->bdH <= 0) return Value::undefined();
+                if (a.empty() || a[0].kind != VKind::Object || !a[0].obj || !a[0].obj->display)
+                    return Value::undefined();
+                const int pw = static_cast<int>(std::lround(self->bdW * self->bdScale));
+                const int ph = static_cast<int>(std::lround(self->bdH * self->bdScale));
+                if (pw <= 0 || ph <= 0) return Value::undefined();
+                Matrix m;
+                m.sx = m.sy = static_cast<float>(self->bdScale / 20.0);
+                // draw(source, matrix, ...)：第二个参数的 AS3 Matrix 把源像素再变换到目标。
+                // 小地图正是用 draw(大地图, 缩小矩阵) 生成的，忽略它只会画进左上角一小块，
+                // 结果就是一张几乎全黑的圆形小地图。
+                if (a.size() > 1 && a[1].kind == VKind::Object && a[1].obj) {
+                    const auto& pr = a[1].obj->props;
+                    auto pn = [&pr](const char* n, float def) -> float {
+                        auto it = pr.find(n);
+                        return it == pr.end() ? def : static_cast<float>(it->second.toNumber());
+                    };
+                    Matrix M;
+                    M.sx = pn("a", 1.0f); M.sy = pn("d", 1.0f);
+                    M.r0 = pn("c", 0.0f); M.r1 = pn("b", 0.0f);
+                    M.tx = pn("tx", 0.0f); M.ty = pn("ty", 0.0f);
+                    Matrix B = m;
+                    m = M.post(B);
+                }
+                renderRuntimeObject(a[0].obj->display, m, movie_, self->bdPixels->data(), pw, ph, 0, 1.0f);
+
+                return Value::undefined();
+            };
+            cd->instanceMembers.push_back(m);
+        }
+        {
+            // copyPixels(source, sourceRect, destPoint)
+            Member m; m.kind = Member::Method; m.name = "copyPixels";
+            m.native = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+                if (!self || !self->bdPixels || a.size() < 3) return Value::undefined();
+                if (a[0].kind != VKind::Object || !a[0].obj || !a[0].obj->bdPixels) {
+
+                    return Value::undefined();
+                }
+                const auto& src = *a[0].obj->bdPixels;
+                const int sw = a[0].obj->bdW, sh = a[0].obj->bdH;
+                const double ss = a[0].obj->bdScale > 0 ? a[0].obj->bdScale : 1.0;
+                const int swp = static_cast<int>(std::lround(sw * ss));
+                auto field = [](const Value& v, const char* k, double def) {
+                    if (v.kind != VKind::Object || !v.obj) return def;
+                    auto it = v.obj->props.find(k);
+                    return it == v.obj->props.end() ? def : it->second.toNumber();
+                };
+                const double rx = field(a[1], "x", 0), ry = field(a[1], "y", 0);
+                const double rw = field(a[1], "width", sw), rh = field(a[1], "height", sh);
+                const double dx = field(a[2], "x", 0), dy = field(a[2], "y", 0);
+                const double ds = self->bdScale > 0 ? self->bdScale : 1.0;
+                const int dwp = static_cast<int>(std::lround(self->bdW * ds));
+                const int dhp = static_cast<int>(std::lround(self->bdH * ds));
+                if (dwp <= 0 || dhp <= 0) return Value::undefined();
+                auto& dst = *self->bdPixels;
+                const int cols = static_cast<int>(std::lround(rw * ds));
+                const int rows = static_cast<int>(std::lround(rh * ds));
+                const int ox = static_cast<int>(std::lround(dx * ds));
+                std::size_t copied = 0, copiedNz = 0;
+                const int oy = static_cast<int>(std::lround(dy * ds));
+                for (int j = 0; j < rows; ++j) {
+                    for (int i = 0; i < cols; ++i) {
+                        const int sx = static_cast<int>(std::lround((rx + i / ds) * ss));
+                        const int sy = static_cast<int>(std::lround((ry + j / ds) * ss));
+                        if (sx < 0 || sy < 0 || sx >= swp || sy >= sh) continue;
+                        const int tx = ox + i, ty = oy + j;
+                        if (tx < 0 || ty < 0 || tx >= dwp || ty >= dhp) continue;
+                        const std::size_t si = (static_cast<std::size_t>(sy) * swp + sx) * 4;
+                        const std::size_t ti = (static_cast<std::size_t>(ty) * dwp + tx) * 4;
+                        if (si + 3 >= src.size() || ti + 3 >= dst.size()) continue;
+                        dst[ti] = src[si]; dst[ti + 1] = src[si + 1];
+                        dst[ti + 2] = src[si + 2]; dst[ti + 3] = src[si + 3];
+                        ++copied; if (src[si + 3]) ++copiedNz;
+                    }
+                }
+                return Value::undefined();
+            };
+            cd->instanceMembers.push_back(m);
+        }
+        {
+            // dispose()/lock()/unlock()：见名知义的空操作，避免脚本走到未解析路径。
+            for (const char* mn : {"dispose", "lock", "unlock"}) {
+                Member m; m.kind = Member::Method; m.name = mn;
+                m.native = [](std::shared_ptr<Object>, const std::vector<Value>&) -> Value {
+                    return Value::undefined();
+                };
+                cd->instanceMembers.push_back(m);
+            }
+        }
+    }
+    {
+        auto c = mkClass("Bitmap", ObjKind::Bitmap);
+        auto cd = c->classDef;
+        cd->ctor = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+            if (!self || !self->display) return Value::undefined();
+            if (!a.empty() && a[0].kind == VKind::Object && a[0].obj && a[0].obj->bdPixels) {
+                self->display->bdPixels = a[0].obj->bdPixels;
+                self->display->bdW = a[0].obj->bdW;
+                self->display->bdH = a[0].obj->bdH;
+                self->display->bdScale = a[0].obj->bdScale;
+                self->props["bitmapData"] = a[0];
+            }
+            return Value::undefined();
+        };
+        Member g; g.kind = Member::Getter; g.name = "bitmapData";
+        g.native = [](std::shared_ptr<Object> self, const std::vector<Value>&) -> Value {
+            if (!self) return Value::nullv();
+            auto it = self->props.find("bitmapData");
+            return it == self->props.end() ? Value::nullv() : it->second;
+        };
+        cd->instanceMembers.push_back(g);
+        Member st; st.kind = Member::Setter; st.name = "bitmapData";
+        st.native = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+            if (!self || !self->display || a.empty()) return Value::undefined();
+            if (a[0].kind == VKind::Object && a[0].obj && a[0].obj->bdPixels) {
+                self->display->bdPixels = a[0].obj->bdPixels;
+                self->display->bdW = a[0].obj->bdW;
+                self->display->bdH = a[0].obj->bdH;
+                self->display->bdScale = a[0].obj->bdScale;
+            }
+            self->props["bitmapData"] = a[0];
+            return Value::undefined();
+        };
+        cd->instanceMembers.push_back(st);
+    }
+
     // ---- 其余常用类（Shape / Bitmap / BitmapData / Loader / LoaderInfo / Sound /
     //      SoundChannel / URLLoader / XML / RegExp / ByteArray / Vector / Dictionary /
     //      SharedObject / Error / MouseEvent / KeyboardEvent ----
-    for (const char* nm : {"Shape", "Bitmap", "BitmapData", "Loader", "LoaderInfo",
+    for (const char* nm : {"Shape", "Loader", "LoaderInfo",
                            "Sound", "SoundChannel", "URLLoader", "URLRequest", "XML",
                            "XMLList", "RegExp", "ByteArray", "Vector", "Dictionary",
                            "SharedObject", "Error", "MouseEvent", "KeyboardEvent",
@@ -4916,6 +5136,26 @@ void Vm::registerNativeClasses() {
                     self->props["message"] = Value::str(a.empty() ? "" : a[0].toString());
                     self->props["errorID"] = Value::intg(a.size() > 1 ? a[1].toInt() : 0);
                 }
+                return Value::undefined();
+            };
+        }
+        // Point / Rectangle：copyPixels(src, rect, point) 与地图格子定位依赖
+        // 这些成员（此前只是空壳类，rect.width / point.x 恒为 undefined）。
+        if (std::strcmp(nm, "Point") == 0) {
+            cd->ctor = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+                if (!self) return Value::undefined();
+                self->props["x"] = Value::num(a.empty() ? 0.0 : a[0].toNumber());
+                self->props["y"] = Value::num(a.size() > 1 ? a[1].toNumber() : 0.0);
+                return Value::undefined();
+            };
+        }
+        if (std::strcmp(nm, "Rectangle") == 0) {
+            cd->ctor = [](std::shared_ptr<Object> self, const std::vector<Value>& a) -> Value {
+                if (!self) return Value::undefined();
+                self->props["x"] = Value::num(a.empty() ? 0.0 : a[0].toNumber());
+                self->props["y"] = Value::num(a.size() > 1 ? a[1].toNumber() : 0.0);
+                self->props["width"] = Value::num(a.size() > 2 ? a[2].toNumber() : 0.0);
+                self->props["height"] = Value::num(a.size() > 3 ? a[3].toNumber() : 0.0);
                 return Value::undefined();
             };
         }
@@ -8840,6 +9080,8 @@ Value Vm::exec(const abc::MethodBody& body, const std::vector<Value>& args,
                const std::vector<std::shared_ptr<Object>>* capturedScope) {
     ExecDepthGuard depthGuard;
     if (g_execDepth > kMaxExecDepth) return Value::undefined();
+    struct DbMiSave { uint32_t prev; DbMiSave(uint32_t n) : prev(g_dbgCurMi) { g_dbgCurMi = n; }
+                      ~DbMiSave() { g_dbgCurMi = prev; } } dbMiSave(body.methodIndex);
     const bool opsCount = std::getenv("SWF_STATE_DBG") != nullptr;
     std::vector<Value> stack;
     stack.reserve(body.maxStack + 8);
@@ -8953,6 +9195,18 @@ Value Vm::exec(const abc::MethodBody& body, const std::vector<Value>& args,
         return Value::undefined();
     };
     static const bool fvmInited = (registerFvmOps(), true);
+    // SWF_AS_ALL：导出全部 ABC instance 的名字与父类名，用于排查同名类/链接。
+    if (std::getenv("SWF_AS_ALL")) {
+        static bool s_allDone = false;
+        if (!s_allDone) {
+            s_allDone = true;
+            for (std::size_t i = 0; i < abc_.instances.size(); ++i)
+                std::fprintf(stderr, "[all] idx=%zu name=%s super=%s\n", i,
+                             qualifiedName(abc_.instances[i].name).c_str(),
+                             abc_.instances[i].superClass < abc_.multinames.size()
+                                 ? qualifiedName(abc_.instances[i].superClass).c_str() : "?");
+        }
+    }
     // SWF_MI_TABLE：一次性打印 method 表（mi -> bi 映射，bi 为 methodBodies 下标）。
     // mi 与 bi 是两个不同序号（method_index / method_body_index），探针需要对照。
     if (std::getenv("SWF_MI_TABLE") && fvmInited) {

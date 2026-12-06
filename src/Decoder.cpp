@@ -2739,11 +2739,37 @@ static void decodeLossless(std::uint8_t fmt, bool withAlpha, std::uint16_t w, st
             }
         }
     } else if (fmt == 5) {
-        for (std::size_t i = 0; i < n; ++i) {
-            bmp.rgba[i*4+0] = byte();
-            bmp.rgba[i*4+1] = byte();
-            bmp.rgba[i*4+2] = byte();
-            bmp.rgba[i*4+3] = withAlpha ? byte() : 0xFF;
+        // 24/32 位像素流。SWF 规范里 DefineBitsLossless(fmt 5) 是 24 位、
+        // DefineBitsLossless2 是 32 位，但实际文件常有 24 位标记 + 32 位数据
+        // （第 4 字节为 0/保留）。此前一律按 3 字节/像素读，宽度一旦不是 4 的
+        // 倍数，每行像素都在错位采样，贴图变成循环彩色竖条纹——地图路面的
+        // 砂石贴图正是这种位图。这里改用实际数据长度判断每像素字节数。
+        const std::size_t row24 = (static_cast<std::size_t>(w) * 3 + 3) & ~static_cast<std::size_t>(3);
+        const std::size_t row32 = static_cast<std::size_t>(w) * 4;
+        const bool stored32 = withAlpha || raw.size() >= row32 * h;
+        const std::size_t rowBytes = stored32 ? row32 : row24;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t i = static_cast<std::size_t>(y) * w + x;
+                // 32 位像素流按 ARGB 存放（A 在前，且为预乘 alpha）。
+                // 按 RGB A 顺序读取会让整张图偏色（地面砂石贴图会变成粉红）。
+                std::uint8_t a = 0xFF, r, g, b;
+                if (stored32) {
+                    a = withAlpha ? byte() : (byte(), 0xFF);
+                    r = byte(); g = byte(); b = byte();
+                    if (withAlpha && a > 0 && a < 0xFF) {
+                        const int ua = 255 * 255 / a;   // 反预乘
+                        r = static_cast<std::uint8_t>(std::min(255, r * ua / 255));
+                        g = static_cast<std::uint8_t>(std::min(255, g * ua / 255));
+                        b = static_cast<std::uint8_t>(std::min(255, b * ua / 255));
+                    }
+                } else {
+                    r = byte(); g = byte(); b = byte();
+                }
+                bmp.rgba[i*4+0] = r; bmp.rgba[i*4+1] = g;
+                bmp.rgba[i*4+2] = b; bmp.rgba[i*4+3] = a;
+            }
+            for (std::size_t k = static_cast<std::size_t>(w) * (stored32 ? 4 : 3); k < rowBytes; ++k) byte();
         }
     }
 }

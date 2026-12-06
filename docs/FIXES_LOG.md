@@ -1844,3 +1844,48 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
   「开始游戏」「游戏说明」水平居中，文字为橄榄色核心 + 白色外光晕，配色/位置与 Ruffle 0.8.0
   的标题屏按钮一致（按钮区域主色统计：橙 255,102,0 / 文字 108,111,52 / 光晕 255,255,255）。
 - `ctest -C Release --output-on-failure`：25/25 通过。
+
+## FIX-2026-043 实现运行时 BitmapData/Bitmap，修好 swf3 进入游戏后的地图与小地图
+
+### 问题
+- swf3（Ambulance Madness）进入关卡后画面只剩灰底 + 治疗面板 + HUD，地图与左上小地图全空。
+- 与 Ruffle 0.8.0 对照：游戏里应有柏油停车场（含白色车位线）、草坪、医院建筑、道路，
+  左上小地图是圆形缩略图 + 车辆位置点。
+
+### 排查
+- `GameMap._onload` 的 `bigMap = Loading.BigMap_static` 与地图绘制无关（`AddShowBox` 不使用它）；
+  先前对静态变量归属的怀疑是歧路。
+- 地图完全由 **运行时 BitmapData** 拼出来：`MapData._onLoad` / `MakeMap_new3` 用
+  `bmd.draw(bigMap)` 生成 2200×2200 的整幅地图片，`AddShowBox` 再用 `copyPixels`
+  从这些大图里切 22×22 的小块，`new Bitmap(bmd)` 后 `addChild` 铺满 25×25 视野。
+- 本项目的 `BitmapData` / `Bitmap` 此前只是空壳类：`draw` / `copyPixels` 完全不存在，
+  `Bitmap` 甚至不是显示对象，所以 625 次切块全部无处落地，渲染器一次也没画过运行时位图。
+- 进一步对照贴图发现 SWF 里 `DefineBitsLossless`（fmt 5）的像素流有两种布局：
+  标 24 位却按 32 位存放（第 4 字节保留），且 32 位像素是 **ARGB**（A 在前、预乘 alpha）。
+  按 3 字节/像素 + RGBA 顺序读取时，宽度不是 4 的倍数就会逐行错位，地图的砂石/草地贴图
+  变成循环彩色条纹（额外叠加成满屏噪点）。
+
+### 修复
+- `include/swf/Fvm.hpp`：DisplayObject 与 Object 增加 `bdPixels / bdW / bdH / bdScale`。
+- `include/swf/DisplayListSink.hpp`：新增 `drawRuntimeBitmap(rgba,w,h,scale,world,cx,blend,alpha)`，
+  默认实现转成 Bitmap 后走 `drawBitmap`。
+- `src/Render.cpp`：
+  - `SoftwareSink::drawRuntimeBitmap` 直接按指针逐像素绘制（支持降采样比例）；
+  - 运行时渲染路径与软件缓冲渲染路径都先画 `d->bdPixels`，再按 characterId 走原有逻辑，
+    因此 `new Bitmap(bmd)` 的显示对象不再需要对应的角色帧。
+- `src/Fvm.cpp`：
+  - `BitmapData` 类：构造（尺寸/透明/底色，超大位图按 2.0e6 像素上限降采样）、
+    `draw(source, matrix)`（`matrix` 参数按 AS3 a/b/c/d/tx/ty 组合到基础变换上）、
+    `copyPixels(source, rect, point)`（含源/目标降采样比例换算）、`dispose/lock/unlock`；
+  - `Bitmap` 类：构造函数共享 BitmapData 像素，`bitmapData` 可读可写，属显示对象；
+  - `Point` / `Rectangle` 构造函数把实参写进 x/y/width/height（`copyPixels` 依赖它们）。
+- `src/Decoder.cpp`：`decodeLossless` 按实际数据长度判断 24/32 位（行按 32 位对齐），
+  32 位按 ARGB + 预乘 alpha 解码并反预乘，修复贴图错位/偏色。
+
+### 验证
+- `swfparser.exe swf3.swf --play-game 4400 _out --click ...`（含 3000:136:454 进入关卡）：
+  p_4399.png 中停车场沥青、白色车位线、草坪、道路、救护车与 Ruffle 基准一致；
+  625 个 22×22 视野块与 9 幅 2200×2200 地图块全部生成并被绘制。
+- 已知未完成：左上圆形小地图仍是黑色（仅车辆位置点可见）；它的内容不由 BitmapData 生成，
+  需要另行排查。
+- `ctest -C Release --output-on-failure`：25/25 通过。

@@ -242,6 +242,12 @@ struct DisplayObject {
     // AS3 Graphics 绘制命令（sprite.graphics 的 beginFill/drawRect/... 按序记录；
     // clear() 清空）。渲染端按命令回放多边形填充与描边。
     std::shared_ptr<std::vector<GraphicsCmd>> graphics;
+    // 运行时 BitmapData 像素（AS3 `new BitmapData(w,h)` / `Bitmap.bitmapData`）：
+    // RGBA 行优先；bdScale 为像素缓冲相对逻辑尺寸的缩放
+    // （1=1:1，超大位图降采样以控制内存）。null 表示不是位图。
+    std::shared_ptr<std::vector<std::uint8_t>> bdPixels;
+    int bdW = 0, bdH = 0;
+    double bdScale = 1.0;
 };
 
 struct Object {
@@ -264,6 +270,10 @@ struct Object {
     // Graphics 实例绑定的宿主显示对象（sprite.graphics 返回的 Graphics 对象持有），
     // 绘制命令写入宿主的 DisplayObject::graphics。
     std::weak_ptr<DisplayObject> gfxTarget;
+    // BitmapData 实例的像素存储（与 Bitmap 显示对象共享同一块缓冲）。
+    std::shared_ptr<std::vector<std::uint8_t>> bdPixels;
+    int bdW = 0, bdH = 0;
+    double bdScale = 1.0;
 };
 
 // ---------- 虚拟机 ----------
