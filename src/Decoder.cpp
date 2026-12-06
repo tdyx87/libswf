@@ -29,7 +29,8 @@ static void skipTagData(ByteView& bv, std::size_t len) { bv.seek(bv.pos() + len)
 
 static int neededBits(std::size_t n);
 static void decodeLossless(std::uint8_t fmt, bool withAlpha, std::uint16_t w, std::uint16_t h,
-                          const std::vector<std::uint8_t>& raw, Bitmap& bmp);
+                          const std::vector<std::uint8_t>& raw, Bitmap& bmp,
+                          int paletteCount = 0);
 
 Matrix Matrix::post(const Matrix& o) const {
     // this * o：先应用 o 再应用 this
@@ -1743,13 +1744,20 @@ static void installBitmapHandlers(TagRegistry<DecodeContext>& reg) {
                     constexpr std::size_t kMaxPixels = 16ull * 1024ull * 1024ull;
                     if (w == 0 || h == 0 ||
                         static_cast<std::size_t>(w) * h > kMaxPixels) return TagStatus::Fail;
+                    // DefineBitsLossless(format 3) 的调色板条目数（count-1）
+                    // 是 zlib 流之前的独立字节，不属于压缩数据；
+                    // 漏读会让 inflate 从 0xFF 开始而失败，整张位图被丢弃
+                    // （swf3 小地图的 920x666 街景就是这种格式）。
+                    int paletteCount = 0;
+                    if (fmt == 3 && r.remaining() > 0)
+                        paletteCount = static_cast<int>(r.readUI8()) + 1;
                     std::vector<std::uint8_t> raw;
                     if (!inflateZlib(r.current(), r.remaining(), raw))
                         return TagStatus::Ok;
                     ch->bitmap->width = w;
                     ch->bitmap->height = h;
                     ch->bitmap->rgba.assign(static_cast<std::size_t>(w) * h * 4, 0);
-                    if (!raw.empty()) decodeLossless(fmt, withAlpha, w, h, raw, *ch->bitmap);
+                    if (!raw.empty()) decodeLossless(fmt, withAlpha, w, h, raw, *ch->bitmap, paletteCount);
                     break;
                 }
                 default:
@@ -2698,7 +2706,8 @@ bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::st
 
 // Lossless 位图：format 3(调色板) / 4(15/16bit) / 5(24/32bit)
 static void decodeLossless(std::uint8_t fmt, bool withAlpha, std::uint16_t w, std::uint16_t h,
-                          const std::vector<std::uint8_t>& raw, Bitmap& bmp) {
+                          const std::vector<std::uint8_t>& raw, Bitmap& bmp,
+                          int paletteCount) {
     const std::size_t n = static_cast<std::size_t>(w) * h;
     if (bmp.rgba.size() < n * 4) return;
     std::size_t p = 0;
@@ -2709,7 +2718,9 @@ static void decodeLossless(std::uint8_t fmt, bool withAlpha, std::uint16_t w, st
         return static_cast<std::uint16_t>(lo | (static_cast<std::uint16_t>(byte()) << 8));
     };
     if (fmt == 3) {
-        const int entries = static_cast<int>(byte()) + 1;
+        // 调色板条目数由 tag 头（zlib 之外）给出；解压流里直接从 RGB(A)
+        // 调色板开始，接着是 8 位索引，每行按 4 字节对齐。
+        const int entries = paletteCount > 0 ? paletteCount : 1;
         std::vector<Color> pal(static_cast<std::size_t>(entries));
         for (int i = 0; i < entries; ++i) {
             pal[static_cast<std::size_t>(i)].r = byte();
@@ -2717,13 +2728,19 @@ static void decodeLossless(std::uint8_t fmt, bool withAlpha, std::uint16_t w, st
             pal[static_cast<std::size_t>(i)].b = byte();
             pal[static_cast<std::size_t>(i)].a = withAlpha ? byte() : 0xFF;
         }
-        for (std::size_t i = 0; i < n; ++i) {
-            std::uint8_t idx = byte();
-            if (idx >= entries) idx = 0;
-            bmp.rgba[i*4+0] = pal[idx].r; bmp.rgba[i*4+1] = pal[idx].g;
-            bmp.rgba[i*4+2] = pal[idx].b; bmp.rgba[i*4+3] = pal[idx].a;
+        const std::size_t rowBytes = (static_cast<std::size_t>(w) + 3) & ~static_cast<std::size_t>(3);
+        for (int y = 0; y < h; ++y) {
+            const std::size_t rowStart = p;
+            for (int x = 0; x < w; ++x) {
+                std::uint8_t idx = byte();
+                if (idx >= entries) idx = 0;
+                const std::size_t i = static_cast<std::size_t>(y) * w + x;
+                bmp.rgba[i*4+0] = pal[idx].r; bmp.rgba[i*4+1] = pal[idx].g;
+                bmp.rgba[i*4+2] = pal[idx].b; bmp.rgba[i*4+3] = pal[idx].a;
+            }
+            p = rowStart + rowBytes;
         }
-    } else if (fmt == 4) {
+        } else if (fmt == 4) {
         for (std::size_t i = 0; i < n; ++i) {
             const std::uint16_t v = u16();
             if (withAlpha) {
