@@ -199,6 +199,7 @@ struct DisplayItem {
     Matrix matrix;                  // 实例变换
     ColorTransform cxform;           // 颜色变换
     std::uint16_t clipDepth = 0;    // 0 = 非裁剪
+    std::uint16_t tabIndex = 0;     // SetTabIndex(66)：键盘 Tab 顺序（0 = 未设置）
     // 裁剪遮罩：被谁裁剪（由 clipDepth 关系决定，渲染时处理）
     int birthFrame = 0;              // 本层时间轴上被放置的帧号（精灵据此对齐内部帧）
     float ratio = 0;                // MorphShape 变形比例 0..1
@@ -307,6 +308,10 @@ struct ButtonDef {
     // soundUp=IdleToOverUp(悬停) soundOver=OverUpToOverDown(按下)
     // soundDown=OverDownToOverUp(抬起) soundOut=OverUpToIdle(移出)
     std::uint16_t soundUp = 0, soundOver = 0, soundDown = 0, soundOut = 0;
+    // 原始 BUTTONRECORD 列表（状态位 + 实例），顺序与文件一致。
+    // DefineButtonCxform(23) 按记录顺序逐个覆盖 ColorTransform，因此必须保留顺序，
+    // 仅靠 up/over/down/hit 四个桶无法还原。
+    std::vector<std::pair<std::uint8_t, DisplayItem>> records;
 };
 
 // SWF 规范规定 DefineFont2/3 的字形定义在 1024×1024 的 EM square 中。
@@ -331,6 +336,11 @@ struct FontGlyphs {
     std::map<int, int> codeToGlyph;   // 字符码 -> 字形索引（运行时文本渲染用）
     // (code1<<16)|code2 -> FontKerningAdjustment（EM 单位）
     std::map<std::uint32_t, int> kerning;
+    // DefineFont4(91)：内嵌 CFF 轮廓。此处按原始数据保留（由文本渲染器按需处理）。
+    bool hasCff = false;
+    std::vector<std::uint8_t> cff;
+    // DefineFont4 自带的字体标志（Italic/Bold 与 DefineFont2 的语义一致）
+    bool deviceFont = false;
 };
 
 // 文本中的一个字形放置（DefineText/Text2 解码结果）
@@ -385,7 +395,7 @@ struct EditText {
 
 // 角色（字典项）
 struct Character {
-    enum class Kind { Shape, Bitmap, Sprite, Font, Text, Morph, EditText, Video, Button } kind = Kind::Shape;
+    enum class Kind { Shape, Bitmap, Sprite, Font, Text, Morph, EditText, Video, Button, Binary } kind = Kind::Shape;
     std::shared_ptr<Shape> shape;
     std::shared_ptr<Bitmap> bitmap;
     std::shared_ptr<FontGlyphs> font;   // Kind::Font
@@ -394,6 +404,8 @@ struct Character {
     std::shared_ptr<EditText> editText;  // Kind::EditText
     std::shared_ptr<VideoStream> video;  // Kind::Video
     std::shared_ptr<ButtonDef> button;   // Kind::Button（四态 + 动作 + 声音）
+    // DefineBinaryData(87)：内嵌二进制资源（AS3 通过 ByteArray 读取）
+    std::shared_ptr<std::vector<std::uint8_t>> binary;  // Kind::Binary
     // Sprite（DefineSprite）内部时间轴的各帧显示列表
     std::vector<Frame> spriteFrames;
     // Sprite 内部帧标签：标签名 -> 1-based 帧号（供 gotoAndStop("label") 解析）。
@@ -430,6 +442,25 @@ struct Movie {
     float frameRate = 12;
     std::uint32_t frameCount = 0;
     std::map<std::uint16_t, std::shared_ptr<Character>> characters;  // characterId -> 角色
+    // ---- 解析覆盖诊断（--inspect 输出）----
+    // 每个 tag 的实际出现次数，以及仍未结构性解析的 tag（正常应为空）。
+    std::map<std::uint16_t, std::uint32_t> tagCounts;
+    std::map<std::uint16_t, std::uint32_t> unparsedTags;
+    // FileAttributes(69) 原始标志位（AS3 的 stage 能力由此推导）
+    std::uint32_t fileAttributes = 0;
+    // ScriptLimits(65)
+    int maxRecursionDepth = 256;
+    int scriptTimeout = 15;
+    // ImportAssets(57) / ImportAssets2(71)
+    struct ImportAssets {
+        std::string url;
+        bool hasDigest = false;
+        std::vector<std::uint8_t> digest;
+        std::map<std::uint16_t, std::string> assets;   // cid -> 导出名
+    };
+    std::vector<ImportAssets> imports;
+    // DefineScalingGrid(78)：角色 id -> 九宫格 RECT（twips）
+    std::map<std::uint16_t, RectB> scalingGrids;
     std::vector<Frame> frames;
     // DoABC 中的 AVM2 字节码（供 AVM2 解释器执行，构建运行时显示列表）
     std::vector<abc::AbcFile> abcFiles;
@@ -446,6 +477,20 @@ struct Movie {
     std::map<std::uint16_t, Sound> sounds;          // characterId -> 声音
     std::map<std::uint16_t, std::shared_ptr<VideoStream>> videos;    // characterId -> 视频流
     // 流式声音（SoundStreamHead + 各帧 SoundStreamBlock）：用于影片背景音
+    // DefineFontAlignZones(73)：每字形两个 FLOAT16（对齐坐标、范围）
+    struct FontZone { float align = 0.0f; float range = 0.0f; };
+    std::map<std::uint16_t, std::uint8_t> fontAlignHints;         // CSMTableHint(2 bit)
+    std::map<std::uint16_t, std::vector<FontZone>> fontAlignZones;
+    // CSMTextSettings(74)
+    struct CsmTextSettings {
+        std::uint8_t flags = 0;      // bits7-6 UseFlashType, bits5-3 GridFit, bits2-0 Reserved
+        float thickness = 0.0f;
+        float sharpness = 0.0f;
+    };
+    std::map<std::uint16_t, CsmTextSettings> textSettings;
+    // EnableTelemetry(93)：32 字节密码散列
+    std::vector<std::uint8_t> telemetryHash;
+
     struct StreamAudio {
         bool have = false;
         std::uint8_t format = 0, rate = 0, bits = 0, channels = 0;

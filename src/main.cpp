@@ -700,6 +700,16 @@ int main(int argc, char** argv) {
 
         if (inspect) {
             std::printf("characters: %zu\n", movie.characters.size());
+            std::printf("tags: %zu kinds, unparsed: %zu\n",
+                        movie.tagCounts.size(), movie.unparsedTags.size());
+            for (const auto& kv : movie.unparsedTags)
+                std::printf("  unparsed tag %u (%s) x%u\n", kv.first,
+                            swf::tagName(static_cast<std::uint16_t>(kv.first)), kv.second);
+            if (movie.fileAttributes)
+                std::printf("fileAttributes: 0x%08X  scriptLimits: depth=%d timeout=%ds\n",
+                            movie.fileAttributes, movie.maxRecursionDepth, movie.scriptTimeout);
+            if (!movie.imports.empty())
+                std::printf("imports: %zu\n", movie.imports.size());
             for (const auto& kv : movie.characters) {
                 const auto& ch = kv.second;
                 if (ch->kind == swf::Character::Kind::Shape && ch->shape) {
@@ -820,10 +830,14 @@ int main(int argc, char** argv) {
             if (!movie.abcFiles.empty()) {
                 for (std::size_t fi = 0; fi < movie.abcFiles.size(); ++fi) {
                     const auto& a = movie.abcFiles[fi];
-                    std::printf("abc[%zu]: v%d.%d methods=%zu bodies=%zu instances=%zu classes=%zu scripts=%zu strings=%zu multinames=%zu\n",
+                    std::size_t exc = 0, metaItems = 0;
+                    for (const auto& bd : a.methodBodies) exc += bd.exceptions.size();
+                    for (const auto& md : a.metadata) metaItems += md.items.size();
+                    std::printf("abc[%zu]: v%d.%d methods=%zu bodies=%zu instances=%zu classes=%zu scripts=%zu strings=%zu multinames=%zu namespaces=%zu metadata=%zu/%zu exceptions=%zu trailing=%zu\n",
                                 fi, a.major, a.minor, a.methods.size(), a.methodBodies.size(),
                                 a.instances.size(), a.classes.size(), a.scripts.size(),
-                                a.strings.size(), a.multinames.size());
+                                a.strings.size(), a.multinames.size(), a.namespaces.size(),
+                                a.metadata.size(), metaItems, exc, a.trailingBytes);
                 }
             }
             for (std::size_t f = 0; f < movie.frames.size(); ++f) {

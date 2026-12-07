@@ -35,6 +35,21 @@ struct Multiname {
     std::vector<uint32_t> typeArgs;
 };
 
+// metadata_info：名字 + 若干 (key, value) 字符串索引
+struct Metadata {
+    uint32_t name = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> items;
+};
+
+// method_body 的异常表项（EXCEPTIONINFO 的五个 u30 字段）
+struct ExceptionHandler {
+    uint32_t from = 0;      // 受保护区间起点（代码字节偏移）
+    uint32_t to = 0;        // 受保护区间终点
+    uint32_t target = 0;    // 处理代码入口
+    uint32_t excType = 0;   // 捕获类型（multiname 索引；0 = 捕获全部）
+    uint32_t varName = 0;   // 绑定的局部变量名（multiname 索引）
+};
+
 struct Traits {
     uint32_t name = 0;      // multiname index
     uint8_t  kind = 0;      // Trait_Slot=0, Trait_Method=1, Trait_Getter=2, Trait_Setter=3, Trait_Class=4, Trait_Function=5, Trait_Const=6
@@ -44,6 +59,8 @@ struct Traits {
     uint8_t  vkind = 0;         // Slot/Const 默认值的常量种类（vkind）
     int      dispId = 0;
     uint32_t metadataCount = 0;
+    uint8_t  attr = 0;                        // trait 属性位：0x10 Final, 0x20 Override, 0x40 Metadata
+    std::vector<uint32_t> metadata;           // metadata_info 索引（attr & 0x40 时有效）
 };
 
 struct MethodParam {
@@ -66,6 +83,8 @@ struct MethodInfo {
     uint32_t nameIndex = 0;    // 方法名（常量池索引）
     std::string name;          // 由 nameIndex 解析出的名字（便于查找）
     uint16_t flags = 0;
+    std::vector<uint32_t> paramNameIndices;   // HAS_PARAM_NAMES 时的常量池索引
+    std::vector<std::string> paramNames;      // 解析后的参数名
     int bodyIndex = -1;        // -> MethodBody（解析后填充）
 };
 
@@ -77,7 +96,8 @@ struct MethodBody {
     uint32_t maxScopeDepth = 0;
     uint32_t codeLength = 0;
     std::vector<uint8_t> code;
-    std::vector<uint32_t> exceptionHandlers;  // 每 5 个 u30: from,to,target,excType,varName
+    std::vector<uint32_t> exceptionHandlers;  // 兼容旧调用方：每 5 个 u30 的扁平视图
+    std::vector<ExceptionHandler> exceptions; // 结构化异常表
     std::vector<Traits> traits;
 };
 
@@ -115,6 +135,8 @@ struct AbcFile {
     std::vector<InstanceInfo> instances;
     std::vector<ClassInfo>    classes;
     std::vector<ScriptInfo>   scripts;
+    std::vector<Metadata>     metadata;
+    std::size_t trailingBytes = 0;   // 最后一个 method_body 之后的剩余字节（应接近 0）
 
     const std::string& str(uint32_t i) const {
         static const std::string kEmpty;

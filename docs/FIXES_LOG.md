@@ -1897,3 +1897,22 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
 - æ ¹å ï¼format 3 ç colorTableSize å­èä½äº zlib æµä¹åï¼ç¬ç«å­èï¼ï¼è§£ç å¨æå®å½ zlib é¦å­è inflate å¤±è´¥åç´æ¥è¿åï¼ä½å¾è¢«ä¸¢å¼ï¼å³ä½¿è§£åæåï¼decodeLossless åå¨è§£åæµåéè¯¯å¤è¯»ä¸ä¸ªâè°è²æ¿æ¡æ°âå­èï¼ä½¿è°è²æ¿ä¸åç´ æ´ä½éä½ã
 - ä¿®å¤ï¼tag 20/36 handler å¯¹ fmt 3 åè¯» colorTableSizeï¼count-1ï¼ï¼åæè°è²æ¿æ¡æ°ä¼ å¥ decodeLosslessï¼fmt 3 è§£åæµä» RGB è°è²æ¿ç¬¬ 0 å­èå¼å§ï¼åç´ ç´¢å¼è¡æ 4 å­èå¯¹é½ãéç¨ SWF è¯­ä¹ä¿®å¤ï¼æ  cid ç¹å¤ã
 - éªè¯ï¼bitmap 1688 è§£ç ä¸ºé»è²è¡åº/ç°è²éè·¯ï¼--play-game 4400 ç p_4399.png ä¸ Ruffle åºå crop å¯¹æ¯ï¼å°å°å¾é»è²è¡åºãç°è²è¡éãæ©è²è½¦è¾ç¹ãå¤åä¸ä½ç½®ä¸è´ï¼ctest 25/25ã
+## FIX-2026-045 tag 与 ABC 解析补全：全部规范 tag 有明确归宿，ABC 结构完整
+
+- 目标：不再有 tag 落到 fallback 默认分支被静默忽略；ABC 从"只取代码字节"补成结构完整的解析结果。
+- tag 层新增：FreeCharacter(3)、DefineButton(7)、DefineButtonCxform(23)、ImportAssets(57)/ImportAssets2(71)、
+  ScriptLimits(65)、SetTabIndex(66)、FileAttributes(69)、DoABC(72，与 82 同布局)、DefineFontAlignZones(73)、
+  CSMTextSettings(74)、DefineScalingGrid(78)、DefineBinaryData(87)、DefineBitsJPEG4(90)、DefineFont4(91)、
+  EnableTelemetry(93)；保留 tag 79/80/85/92/94/254/1022 显式结构跳过。
+- 覆盖诊断：TagPipeline 增加 Observer；Movie 新增 tagCounts / unparsedTags；--inspect 输出 tag 种类数、
+  未解析 tag（名字 + 次数）、FileAttributes/ScriptLimits/imports，未解析项不再无声消失。
+- 数据模型：ButtonDef 保留原始 BUTTONRECORD 顺序（DefineButtonCxform 依序覆盖 cxform）；DisplayItem.tabIndex；
+  Character::Kind::Binary 与 binary 负载；FontGlyphs 保存 DefineFont4 的 CFF/粗斜体；Movie 增加
+  imports / scalingGrids / fontAlignZones / textSettings / telemetryHash。
+- ABC 层：metadata_info（名字 + 键值对）、trait 属性位与 metadata 索引、HAS_PARAM_NAMES 参数名、
+  method_body 结构化异常表（保留旧的扁平视图）、trailingBytes；常量池与各段计数加越界守卫，
+  异常计数不再可能触发巨量分配。
+- 验证：新增 tests/test_tag_abc.cpp（合成 SWF + 合成 ABC）覆盖上述 tag 字段与 ABC metadata/参数名/异常/
+  trait 属性，断言 unparsedTags 为空且 ABC 恰好消费完整缓冲；ctest 26/26 通过；swf..swf5 --inspect
+  均为 unparsed: 0、ABC trailing=0。
+

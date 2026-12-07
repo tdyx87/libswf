@@ -315,6 +315,15 @@ if(MSVC)
 endif()
 add_test(NAME swfparser_edittext COMMAND test_edittext)
 
+# M5 tag/ABC completeness test
+add_executable(test_tag_abc tests/test_tag_abc.cpp)
+target_link_libraries(test_tag_abc PRIVATE swf_render)
+if(MSVC)
+    target_compile_options(test_tag_abc PRIVATE /W3 /utf-8)
+    target_compile_definitions(test_tag_abc PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME swfparser_tag_abc COMMAND test_tag_abc)
+
 # PlaceObject3(tag 70) PlaceFlag2 位定义与字段顺序测试
 add_executable(test_placeobject3 tests/test_placeobject3.cpp)
 target_link_libraries(test_placeobject3 PRIVATE swf_render)

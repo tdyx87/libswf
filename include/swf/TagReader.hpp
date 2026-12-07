@@ -146,8 +146,12 @@ class TagPipeline {
 public:
     using Fallback = std::function<TagStatus(ByteView&, Context&, const TagHeader&)>;
 
-    TagPipeline(const TagRegistry<Context>& registry, Fallback fallback)
-        : registry_(registry), fallback_(std::move(fallback)) {}
+    using Observer = std::function<void(std::uint16_t, TagStatus)>;
+
+    TagPipeline(const TagRegistry<Context>& registry, Fallback fallback,
+                Observer observer = Observer())
+        : registry_(registry), fallback_(std::move(fallback)),
+          observer_(std::move(observer)) {}
 
     TagStatus run(const std::uint8_t* base, std::size_t avail, std::size_t startPos,
                   Context& ctx, std::size_t maxTags = 1u << 20,
@@ -174,6 +178,9 @@ public:
             }
             if (reader.overflow() && st != TagStatus::Stop) st = TagStatus::Fail;
 
+            // 观察者：统计每个 tag 的实际处理结果（诊断未解析/失败的 tag）。
+            if (observer_) observer_(th.code, st);
+
             pos = th.dataEnd;
             if (lastPos) *lastPos = pos;
             if (st == TagStatus::Stop || st == TagStatus::Fail) return st;
@@ -184,6 +191,7 @@ public:
 private:
     const TagRegistry<Context>& registry_;
     Fallback fallback_;
+    Observer observer_;
 };
 
 }  // namespace swf

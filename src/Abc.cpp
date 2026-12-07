@@ -15,6 +15,7 @@ public:
 
     bool eof() const { return p_ >= n_; }
     size_t pos() const { return p_; }
+    size_t n() const { return n_; }
     void seek(size_t p) { p_ = p; }
 
     uint8_t u8() {
@@ -68,11 +69,15 @@ private:
 
 void readTraits(Reader& r, std::vector<Traits>& out) {
     uint32_t count = r.u30();
+    // 每条 trait 至少 2 字节（name u30 + tag u8）：计数超过剩余字节数即数据损坏，
+    // 直接中止，避免畸形文件让解析器分配/循环到天量。
+    if (count > r.n() - r.pos()) { r.setBad(); return; }
     for (uint32_t i = 0; i < count && !r.bad() && !r.eof(); ++i) {
         Traits t;
         t.name = r.u30();
         uint8_t kb = r.u8();
         t.kind = static_cast<uint8_t>(kb & 0x0F);
+        t.attr = static_cast<uint8_t>(kb & 0xF0);
         switch (t.kind) {
             case 0x00:  // Slot
             case 0x06:  // Const
@@ -102,8 +107,9 @@ void readTraits(Reader& r, std::vector<Traits>& out) {
         // metadata 仅当 ATTR_Metadata(0x40) 置位时存在，count 为 u30
         if (kb & 0x40) {
             uint32_t mc = r.u30();
-            for (uint32_t m = 0; m < mc && !r.eof(); ++m) r.u30();
+            if (mc > r.n() - r.pos()) { r.setBad(); return; }
             t.metadataCount = mc;
+            for (uint32_t m = 0; m < mc && !r.eof(); ++m) t.metadata.push_back(r.u30());
         } else {
             t.metadataCount = 0;
         }
@@ -241,7 +247,8 @@ bool parseAbc(const uint8_t* data, size_t size, AbcFile& out, std::string& err) 
             }
         }
         if (m.flags & 0x80) {  // HAS_PARAM_NAMES
-            for (uint32_t k = 0; k < paramCount; ++k) r.u30();
+            m.paramNameIndices.reserve(paramCount);
+            for (uint32_t k = 0; k < paramCount; ++k) m.paramNameIndices.push_back(r.u30());
         }
     }
     // 临时诊断：打印可选参数默认值候选解析与字符串池
@@ -269,10 +276,17 @@ bool parseAbc(const uint8_t* data, size_t size, AbcFile& out, std::string& err) 
 
     // ---- metadata ----
     uint32_t metaCount = r.u30();
+    out.metadata.resize(metaCount);
     for (uint32_t i = 0; i < metaCount && !r.eof() && !r.bad(); ++i) {
-        r.u30();  // name
+        Metadata& md = out.metadata[i];
+        md.name = r.u30();
         uint32_t ic = r.u30();
-        for (uint32_t k = 0; k < ic; ++k) { r.u30(); r.u30(); }
+        if (ic > r.n() - r.pos()) { r.setBad(); break; }
+        for (uint32_t k = 0; k < ic && !r.eof(); ++k) {
+            uint32_t key = r.u30();
+            uint32_t val = r.u30();
+            md.items.emplace_back(key, val);
+        }
     }
 
     // ---- instances / classes ----
@@ -323,12 +337,20 @@ bool parseAbc(const uint8_t* data, size_t size, AbcFile& out, std::string& err) 
             r.seek(r.pos() + b.codeLength);
         } else { err = "abc code oob"; return false; }
         uint32_t excCount = r.u30();
+        if (excCount > r.n() - r.pos()) { err = "abc exception count"; return false; }
         for (uint32_t k = 0; k < excCount; ++k) {
-            b.exceptionHandlers.push_back(r.u30());
-            b.exceptionHandlers.push_back(r.u30());
-            b.exceptionHandlers.push_back(r.u30());
-            b.exceptionHandlers.push_back(r.u30());
-            b.exceptionHandlers.push_back(r.u30());
+            ExceptionHandler eh;
+            eh.from = r.u30();
+            eh.to = r.u30();
+            eh.target = r.u30();
+            eh.excType = r.u30();
+            eh.varName = r.u30();
+            b.exceptionHandlers.push_back(eh.from);
+            b.exceptionHandlers.push_back(eh.to);
+            b.exceptionHandlers.push_back(eh.target);
+            b.exceptionHandlers.push_back(eh.excType);
+            b.exceptionHandlers.push_back(eh.varName);
+            b.exceptions.push_back(eh);
         }
         readTraits(r, b.traits);
     }
@@ -374,6 +396,12 @@ bool parseAbc(const uint8_t* data, size_t size, AbcFile& out, std::string& err) 
             out.methods[i].name = out.str(out.methods[i].nameIndex);
     }
 
+    // 参数名索引 -> 字符串（HAS_PARAM_NAMES）
+    for (auto& m : out.methods) {
+        m.paramNames.reserve(m.paramNameIndices.size());
+        for (uint32_t idx : m.paramNameIndices) m.paramNames.push_back(out.str(idx));
+    }
+    if (!r.bad() && r.pos() < size) out.trailingBytes = size - r.pos();
     if (r.bad()) { err = "abc truncated"; return false; }
     if (std::getenv("SWF_AS_DEBUG")) {
         for (size_t i = 0; i < out.instances.size(); ++i) {

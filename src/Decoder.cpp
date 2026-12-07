@@ -178,6 +178,26 @@ static void readColor(ByteView& bv, bool alpha, Color& c) {
     c.a = alpha ? bv.readUI8() : 0xFF;
 }
 
+// FLOAT32（CSMTextSettings 的 Thickness/Sharpness 用；SWF 为小端 IEEE-754）
+static float readF32(ByteView& bv) {
+    const std::uint32_t bits = bv.readUI32();
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+// FLOAT16（DefineFontAlignZones 的 ZONE 字段）：IEEE-754 半精度。
+static float halfToFloat(std::uint16_t h) {
+    const int sign = (h >> 15) & 1;
+    const int exp = (h >> 10) & 0x1F;
+    const int mant = h & 0x3FF;
+    float v;
+    if (exp == 0) v = std::ldexp(static_cast<float>(mant), -24);
+    else if (exp == 31) v = 0.0f;   // Inf/NaN：对齐区无意义，归零
+    else v = std::ldexp(static_cast<float>(mant | 0x400), exp - 25);
+    return sign ? -v : v;
+}
+
 // ---------- 交互解析辅助（AVM1 播放需要） ----------
 static std::string readStringZ(ByteView& bv, std::size_t limit) {
     std::string s;
@@ -1572,6 +1592,8 @@ static std::shared_ptr<Character> decodeButton2(ByteView& bv,
         // 否则滤镜/混合模式的字节会被当成下一条 BUTTONRECORD 解析出垃圾状态项）
         if (recFlags & 0x20) it.blend = static_cast<BlendMode>(bv.readUI8());
         if (recFlags & 0x10) parseFilterList(bv, it.filters);
+        // 原始记录（供 DefineButtonCxform 按文件顺序改写）
+        btn->records.push_back({recFlags, it});
         // 状态位：0x01 Up 0x02 Over 0x04 Down 0x08 Hit（可组合，组合时归入各桶）
         if (recFlags & 0x01) btn->up.push_back(it);
         if (recFlags & 0x02) btn->over.push_back(it);
@@ -1984,7 +2006,7 @@ bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::st
         }
         return TagStatus::Ok;
     });
-    registry.add(82, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+    registry.add({72, 82}, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
         ByteView bv = r.absView();
         const std::uint8_t* base = r.fileBase();
         const std::size_t doff = r.dataOffset(), tEnd = doff + r.length();
@@ -2677,6 +2699,263 @@ bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::st
         return TagStatus::Ok;
     });
 
+    // ================= M5：其余规范 tag 的结构化解析 =================
+    // 目标：TagCode.hpp 里出现的每个 tag 都有明确归宿（解析 / 保留跳过），
+    // 由 --inspect 的 unparsed 列表兜底，不允许静默忽略。
+
+    // FreeCharacter(3)：从字典移除角色
+    registry.add(3, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(2)) return TagStatus::Fail;
+        ctx.characters.erase(r.readUI16());
+        return TagStatus::Ok;
+    });
+
+    // DefineButton(7)：四态记录（恒含 CXFORMWITHALPHA）+ BUTTONACTIONRECORD 列表
+    registry.add(7, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        ByteView bv = r.absView();
+        const std::size_t tEnd = r.dataOffset() + r.length();
+        if (!bv.has(2)) return TagStatus::Fail;
+        const std::uint16_t id = bv.readUI16();
+        auto btn = std::make_shared<ButtonDef>();
+        int guard = 0;
+        while (bv.pos() + 1 <= tEnd && !bv.overflow() && ++guard <= 1024) {
+            const std::uint8_t sf = bv.readUI8();
+            if (sf == 0) break;                       // ButtonRecordEnd
+            if (bv.pos() + 6 > tEnd) break;
+            DisplayItem it;
+            it.characterId = bv.readUI16();
+            it.depth = bv.readUI16();
+            auto ic = ctx.characters.find(it.characterId);
+            if (ic != ctx.characters.end()) it.character = ic->second;
+            it.matrix = readMatrix(bv);
+            it.cxform = readCXForm(bv, true);
+            btn->records.push_back({sf, it});
+        }
+        // BUTTONACTIONRECORD：Size(UI16) + CondFlags(UI16) + Actions（Size 含 CondFlags）
+        while (bv.pos() + 2 <= tEnd && !bv.overflow()) {
+            const std::uint16_t sz = bv.readUI16();
+            if (sz == 0) break;
+            if (bv.pos() + 2 > tEnd) break;
+            const std::uint16_t cond = bv.readUI16();
+            std::size_t actEnd = bv.pos() + (sz >= 2 ? static_cast<std::size_t>(sz - 2) : 0);
+            if (actEnd > tEnd) actEnd = tEnd;
+            avm1::Script sc = readAvm1UntilEnd(bv, bv.pos(), actEnd);
+            if (!sc.actions.empty()) {
+                for (int bit = 0; bit < 9; ++bit)
+                    if (cond & (1 << bit)) btn->actions[bit] = sc;
+                if (cond & 0xFE00) btn->keyActions[(cond & 0xFE00) >> 9] = sc;
+            }
+            bv.seek(actEnd);
+        }
+        for (const auto& rec : btn->records) {
+            if (rec.first & 0x01) btn->up.push_back(rec.second);
+            if (rec.first & 0x02) btn->over.push_back(rec.second);
+            if (rec.first & 0x04) btn->down.push_back(rec.second);
+            if (rec.first & 0x08) btn->hit.push_back(rec.second);
+        }
+        auto ch = std::make_shared<Character>();
+        ch->kind = Character::Kind::Button;
+        ch->button = btn;
+        ctx.characters[id] = ch;
+        return TagStatus::Ok;
+    });
+
+    // DefineButtonCxform(23)：按 BUTTONRECORD 顺序覆盖每个实例的颜色变换
+    registry.add(23, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        ByteView bv = r.absView();
+        const std::size_t tEnd = r.dataOffset() + r.length();
+        if (!bv.has(2)) return TagStatus::Fail;
+        auto it = ctx.characters.find(bv.readUI16());
+        if (it == ctx.characters.end() || !it->second || !it->second->button) return TagStatus::Ok;
+        auto& btn = *it->second->button;
+        for (auto& rec : btn.records) {
+            if (bv.pos() >= tEnd) break;
+            rec.second.cxform = readCXForm(bv, true);
+        }
+        // 重建四态桶（记录本身没变，只是颜色变了）
+        btn.up.clear(); btn.over.clear(); btn.down.clear(); btn.hit.clear();
+        for (const auto& rec : btn.records) {
+            if (rec.first & 0x01) btn.up.push_back(rec.second);
+            if (rec.first & 0x02) btn.over.push_back(rec.second);
+            if (rec.first & 0x04) btn.down.push_back(rec.second);
+            if (rec.first & 0x08) btn.hit.push_back(rec.second);
+        }
+        return TagStatus::Ok;
+    });
+
+    // ImportAssets(57) / ImportAssets2(71)
+    registry.add({57, 71}, [](TagReader& r, DecodeContext& ctx, std::uint16_t code) -> TagStatus {
+        ByteView bv = r.absView();
+        const std::size_t tEnd = r.dataOffset() + r.length();
+        Movie::ImportAssets imp;
+        int c = 0;
+        while (bv.pos() < tEnd && (c = bv.readUI8()) != 0 && c != -1) imp.url.push_back(static_cast<char>(c));
+        if (code == 71) {
+            if (bv.pos() + 2 > tEnd) return TagStatus::Ok;
+            bv.readUI8();                                  // Reserved
+            const std::uint8_t hasDigest = bv.readUI8();
+            if (hasDigest) {
+                for (int k = 0; k < 32 && bv.pos() < tEnd; ++k) imp.digest.push_back(bv.readUI8());
+                imp.hasDigest = true;
+            }
+        }
+        if (bv.pos() + 2 > tEnd) return TagStatus::Ok;
+        const std::uint16_t count = bv.readUI16();
+        for (std::uint16_t k = 0; k < count && bv.pos() < tEnd; ++k) {
+            std::uint16_t cid = bv.readUI16();
+            std::string nm; int ch = 0;
+            while (bv.pos() < tEnd && (ch = bv.readUI8()) != 0 && ch != -1) nm.push_back(static_cast<char>(ch));
+            imp.assets[cid] = nm;
+        }
+        ctx.movie.imports.push_back(std::move(imp));
+        return TagStatus::Ok;
+    });
+
+    // ScriptLimits(65)：最大递归深度 + 脚本超时
+    registry.add(65, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(4)) return TagStatus::Fail;
+        ctx.movie.maxRecursionDepth = static_cast<int>(r.readUI16());
+        ctx.movie.scriptTimeout = static_cast<int>(r.readUI16());
+        return TagStatus::Ok;
+    });
+
+    // SetTabIndex(66)：当前显示列表该 depth 的 Tab 顺序
+    registry.add(66, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(4)) return TagStatus::Fail;
+        const std::uint16_t depth = r.readUI16();
+        const std::uint16_t tab = r.readUI16();
+        auto it = ctx.displayList.find(depth);
+        if (it != ctx.displayList.end()) it->second.tabIndex = tab;
+        return TagStatus::Ok;
+    });
+
+    // FileAttributes(69)
+    registry.add(69, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(4)) return TagStatus::Fail;
+        ctx.movie.fileAttributes = r.readUI32();
+        return TagStatus::Ok;
+    });
+
+    // DefineFontAlignZones(73)
+    registry.add(73, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(3)) return TagStatus::Fail;
+        const std::uint16_t fid = r.readUI16();
+        const std::uint8_t hint = r.readUI8();     // CSMTableHint(2 bit) + Reserved(6 bit)
+        ctx.movie.fontAlignHints[fid] = static_cast<std::uint8_t>(hint >> 6);
+        std::size_t count = 0;
+        auto fit = ctx.characters.find(fid);
+        if (fit != ctx.characters.end() && fit->second && fit->second->font)
+            count = fit->second->font->shapes.size();
+        if (count == 0) count = r.remaining() / 4;  // 字体尚未定义：按 Zone 尺寸推断
+        auto& zones = ctx.movie.fontAlignZones[fid];
+        zones.reserve(count);
+        for (std::size_t i = 0; i < count && r.has(4); ++i) {
+            Movie::FontZone z;
+            z.align = halfToFloat(r.readUI16());
+            z.range = halfToFloat(r.readUI16());
+            zones.push_back(z);
+        }
+        return TagStatus::Ok;
+    });
+
+    // CSMTextSettings(74)
+    registry.add(74, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(3)) return TagStatus::Fail;
+        const std::uint16_t tid = r.readUI16();
+        Movie::CsmTextSettings s;
+        s.flags = r.readUI8();
+        if (r.has(8)) {
+            ByteView bv = r.bytes();
+            s.thickness = readF32(bv);
+            s.sharpness = readF32(bv);
+        }
+        ctx.movie.textSettings[tid] = s;
+        return TagStatus::Ok;
+    });
+
+    // DefineScalingGrid(78)：九宫格缩放区
+    registry.add(78, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(2)) return TagStatus::Fail;
+        const std::uint16_t id = r.readUI16();
+        ByteView bv = r.bytes();
+        const Rect gr = readRect(bv);
+        RectB rb;
+        rb.x0 = gr.xMin; rb.y0 = gr.yMin; rb.x1 = gr.xMax; rb.y1 = gr.yMax;
+        ctx.movie.scalingGrids[id] = rb;
+        return TagStatus::Ok;
+    });
+
+    // DefineBinaryData(87)
+    registry.add(87, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(6)) return TagStatus::Fail;
+        const std::uint16_t id = r.readUI16();
+        r.readUI32();                                  // Reserved
+        auto data = std::make_shared<std::vector<std::uint8_t>>(
+            r.current(), r.current() + r.remaining());
+        auto ch = std::make_shared<Character>();
+        ch->kind = Character::Kind::Binary;
+        ch->binary = std::move(data);
+        ctx.characters[id] = ch;
+        return TagStatus::Ok;
+    });
+
+    // DefineBitsJPEG4(90)：UI16 id + UI32 jpegSize + JPEG + zlib alpha + FIXED8 deblock
+    registry.add(90, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (r.remaining() < 6) return TagStatus::Fail;
+        const std::uint16_t id = r.readUI16();
+        const std::uint32_t jpegSize = r.readUI32();
+        if (jpegSize > r.remaining()) return TagStatus::Fail;
+        const std::uint8_t* jpeg = r.current();
+        r.skip(jpegSize);
+        auto bmp = std::make_shared<Bitmap>();
+        if (jpegSize > 0 && jpegSize <= static_cast<std::uint32_t>(INT_MAX))
+            decodeJpeg(jpeg, static_cast<int>(jpegSize), *bmp);
+        std::size_t alphaLen = r.remaining();
+        if (alphaLen >= 2) alphaLen -= 2;              // 末尾 FIXED8 DeblockParam
+        std::vector<std::uint8_t> alpha;
+        if (alphaLen > 0 && inflateZlib(r.current(), alphaLen, alpha)) applyAlpha(*bmp, alpha);
+        if (r.remaining() >= 2) r.readUI16();          // DeblockParam
+        auto ch = std::make_shared<Character>();
+        ch->kind = Character::Kind::Bitmap;
+        ch->bitmap = std::move(bmp);
+        ctx.characters[id] = ch;
+        return TagStatus::Ok;
+    });
+
+    // DefineFont4(91)：FontID + FontFlags + FontName + CFF 数据
+    registry.add(91, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(3)) return TagStatus::Fail;
+        const std::uint16_t id = r.readUI16();
+        const std::uint8_t flags = r.readUI8();
+        ByteView bv = r.bytes();
+        std::string name; int c = 0;
+        while (!bv.overflow() && (c = bv.readUI8()) != 0 && c != -1) name.push_back(static_cast<char>(c));
+        auto fg = std::make_shared<FontGlyphs>();
+        fg->name = name;
+        fg->italic = (flags & 0x02) != 0;
+        fg->bold = (flags & 0x04) != 0;
+        fg->hasCff = (flags & 0x01) != 0;
+        if (fg->hasCff) fg->cff.assign(bv.current(), bv.current() + bv.remaining());
+        auto ch = std::make_shared<Character>();
+        ch->kind = Character::Kind::Font;
+        ch->font = std::move(fg);
+        ctx.characters[id] = ch;
+        if (!name.empty()) ctx.movie.fontNames[id] = name;
+        return TagStatus::Ok;
+    });
+
+    // EnableTelemetry(93)：Reserved UI16 + 32 字节密码散列
+    registry.add(93, [](TagReader& r, DecodeContext& ctx, std::uint16_t) -> TagStatus {
+        if (!r.has(2)) return TagStatus::Fail;
+        r.readUI16();
+        for (int k = 0; k < 32 && r.has(1); ++k) ctx.movie.telemetryHash.push_back(r.readUI8());
+        return TagStatus::Ok;
+    });
+
+    // 规范保留/内部 tag：结构上整体跳过（不是"未解析"，不参与语义处理）
+    registry.add({79, 80, 85, 92, 94, 254, 1022},
+        [](TagReader&, DecodeContext&, std::uint16_t) -> TagStatus { return TagStatus::Ok; });
+
     TagPipeline<DecodeContext> pipeline(registry,
         [base, avail](ByteView& bv, DecodeContext& ctx, const TagHeader& th) -> TagStatus {
             const std::uint16_t code = th.code;
@@ -2688,10 +2967,13 @@ bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::st
             // 由 TagPipeline 在进入 switch 之前按 Registry 分派。
 
             default:
-                break;  // 其它标签暂忽略
+                // 既没有注册 handler，也没有在上面显式处理：记录下来而不是静默丢弃。
+                ctx.movie.unparsedTags[code] += 1;
+                break;
         }
         return TagStatus::Ok;
-    });
+    },
+    [&ctx](std::uint16_t code, TagStatus) { ctx.movie.tagCounts[code] += 1; });
     // End(Stop) / 数据不足(Incomplete) / 损坏(Fail) 都会让管道停下；
     // 与旧实现一致，此处保留已解析出的帧并正常收尾。
     pipeline.run(base, avail, pos, ctx);
