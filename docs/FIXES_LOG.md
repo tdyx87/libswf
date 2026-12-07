@@ -1932,3 +1932,35 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
 - 验证：新增 tests/test_cff.cpp（最小 CFF + 端到端 DefineFont4 接线 + 截断拒绝），
   tests/test_tag_abc.cpp 增加 SymbolClass 二进制资产 → ByteArray 断言；ctest 27/27 通过。
 
+## FIX-2026-047 应用 DefineFontAlignZones/CSMTextSettings 的栅格化提示 + ImportAssets 跨 SWF 装载
+
+两处此前只做"解析入库"、未产生实际效果的 tag 现在都接上了语义实现（不再留待后续）：
+
+- 文本 hinting（DefineFontAlignZones 73 / CSMTextSettings 74）：
+  - 解码收尾 `applyTextHints` 把 textSettings（TextID 可指向字体、DefineText 或
+    DefineEditText，后两者按所用字体归并）的 GridFit/Thickness/Sharpness 与
+    fontAlignZones 的 (align,range) 落到 `FontGlyphs`，渲染器只需字体即可用。
+  - grid-fit（`snapTextGlyph`）：Pixel 模式把字形设备原点吸附整像素，SubPixel/
+    SubPixelPositioning 水平保留 1/3 像素定位、垂直仍吸附整像素；有对齐区时先按
+    zone.align（em 比例、基线以上为正）把横笔画对齐到像素行，位移限制在 zone.range
+    内。DefineText 与 DefineEditText（含 GPU sink，共享 layoutEditText）都生效。
+  - Thickness/Sharpness（`csmCoverage`）：在覆盖率域整形——Thickness 的正负决定
+    3x3 覆盖率膨胀/腐蚀（负值让笔画变细，支持 Flash IDE 的 0..200 刻度归一），
+    Sharpness 作覆盖率 gamma 收紧边缘。嵌入字形与设备字体（GDI 轮廓）走同一套
+    `FillAccum` 覆盖率累积；DefineText 通过新增的 `IDisplayListSink::drawGlyphHinted`
+    （缺省实现等价 drawGlyph）下传参数，软件 sink 实现，GPU sink 已由矩阵吸附获得
+    grid-fit。
+- ImportAssets(57)/ImportAssets2(71) 跨 SWF 装载：
+  - `DecodeOptions{ loadAsset, maxImportDepth }` + `decodeMovie` 新重载；解码收尾
+    `resolveImportAssets` 用回调读取外部 SWF、递归解码（带深度上限），按
+    ExportAssets(56)/SymbolClass(77) 的导出名（支持命名空间末段与大小写不敏感回退）
+    把角色挂到导入方使用的 cid 上，并把外部字典按 id 补入（目标影片已定义的 id 优先）。
+  - `makeDirectoryAssetLoader(baseDir)` / `directoryOf(path)`：相对 URL 按 baseDir
+    拼接，绝对路径与裸 URL 也会尝试，读不到就跳过（不伪造资源）。
+  - `Player::load(data, err, baseDir)`（旧调用保持默认参数兼容，`loadFile` 自动传
+    文件所在目录）；`main.cpp` 两条解码路径同样传入目录装载器。
+- 验证：新增 tests/test_import_hints.cpp —— 合成外部/主片 SWF 验证导入角色挂载（无
+  loader 时不挂、不伪造），并手工构造 Movie 验证 GridFit 吸附、对齐区位移、
+  Thickness 加粗/变细与 Sharpness 都实际改变渲染像素；ctest 28/28 通过（含 real_swf
+  像素回归）。
+

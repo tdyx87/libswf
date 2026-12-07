@@ -22,7 +22,10 @@ public:
     Player();
     ~Player();
 
-    bool load(const std::vector<std::uint8_t>& data, std::string& err);
+    // baseDir 用于解析 ImportAssets 引用的外部 SWF（相对路径按它拼接）；
+    // 留空表示不装载外部资源，导入的角色保持缺失。
+    bool load(const std::vector<std::uint8_t>& data, std::string& err,
+              const std::string& baseDir = std::string());
     bool loadFile(const char* path, std::string& err);
 
     void play(); void stop(); void gotoAndPlay(int frame); void gotoAndStop(int frame);

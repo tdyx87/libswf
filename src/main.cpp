@@ -460,7 +460,9 @@ int main(int argc, char** argv) {
         if (!readFile(path, buf)) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 1; }
         swf::Movie movie;
         std::string err;
-        if (!swf::decodeMovie(buf.data(), buf.size(), movie, err)) {
+        swf::DecodeOptions opt;
+        opt.loadAsset = swf::makeDirectoryAssetLoader(swf::directoryOf(path));
+        if (!swf::decodeMovie(buf.data(), buf.size(), movie, err, opt)) {
             std::fprintf(stderr, "decode failed: %s\n", err.c_str());
             return 1;
         }
@@ -563,7 +565,9 @@ int main(int argc, char** argv) {
         if (!readFile(path, buf)) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 1; }
         swf::Movie movie;
         std::string err;
-        if (!swf::decodeMovie(buf.data(), buf.size(), movie, err)) {
+        swf::DecodeOptions opt;
+        opt.loadAsset = swf::makeDirectoryAssetLoader(swf::directoryOf(path));
+        if (!swf::decodeMovie(buf.data(), buf.size(), movie, err, opt)) {
             std::fprintf(stderr, "decode failed: %s\n", err.c_str());
             return 1;
         }

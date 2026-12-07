@@ -237,8 +237,11 @@ avm1::Value Player::callExt(const std::string& method,
     return ext_->call(method, makeExtContext(), args);
 }
 
-bool Player::load(const std::vector<std::uint8_t>& data, std::string& err) {
-    if (!decodeMovie(data.data(), data.size(), movie_, err)) return false;
+bool Player::load(const std::vector<std::uint8_t>& data, std::string& err,
+                  const std::string& baseDir) {
+    DecodeOptions opt;
+    if (!baseDir.empty()) opt.loadAsset = makeDirectoryAssetLoader(baseDir);
+    if (!decodeMovie(data.data(), data.size(), movie_, err, opt)) return false;
     if (movie_.frames.empty()) { err = "SWF has no frames"; return false; }
     stageW_ = static_cast<int>((movie_.frameSize.x1 - movie_.frameSize.x0) / 20.0f);
     stageH_ = static_cast<int>((movie_.frameSize.y1 - movie_.frameSize.y0) / 20.0f);
@@ -289,7 +292,7 @@ bool Player::loadFile(const char* path, std::string& err) {
                                      static_cast<std::size_t>(n);
     std::fclose(f);
     if (!ok) return false;
-    return load(buf, err);
+    return load(buf, err, directoryOf(path));
 }
 
 // 把 old 实例的运行时状态（含子树）搬到 d：同一 depth/角色的实例在显示列表逐帧重建时

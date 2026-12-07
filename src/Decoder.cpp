@@ -1871,7 +1871,61 @@ static void expandShapeTweens(std::map<std::uint16_t, std::shared_ptr<Character>
     }
 }
 
+static bool decodeMovieImpl(const std::uint8_t* data, std::size_t size, Movie& out,
+                            std::string& err, const DecodeOptions& options, int depth);
+static void applyTextHints(Movie& movie);
+static void resolveImportAssets(Movie& movie, const DecodeOptions& options, int depth);
+
+std::string directoryOf(const std::string& path) {
+    const std::size_t p = path.find_last_of("/\\");
+    if (p == std::string::npos) return std::string();
+    return path.substr(0, p);
+}
+
+AssetLoader makeDirectoryAssetLoader(std::string baseDir) {
+    return [baseDir](const std::string& url, std::vector<std::uint8_t>& out) -> bool {
+        if (url.empty()) return false;
+        std::vector<std::string> tries;
+        const char kSep = static_cast<char>(92);   // backslash
+        const bool absolute = url[0] == '/' || url[0] == kSep ||
+                              (url.size() > 2 && url[1] == ':');
+        if (absolute) tries.push_back(url);
+        if (!baseDir.empty()) {
+            std::string prefix = baseDir;
+            if (prefix.back() != '/' && prefix.back() != kSep) prefix.push_back('/');
+            tries.push_back(prefix + url);
+        }
+        tries.push_back(url);
+        for (const auto& p : tries) {
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) continue;
+            std::fseek(f, 0, SEEK_END);
+            const long n = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            bool ok = n >= 0;
+            if (ok) {
+                out.resize(static_cast<std::size_t>(n));
+                ok = n == 0 || std::fread(out.data(), 1, static_cast<std::size_t>(n), f) ==
+                                   static_cast<std::size_t>(n);
+            }
+            std::fclose(f);
+            if (ok) return true;
+        }
+        return false;
+    };
+}
+
 bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::string& err) {
+    return decodeMovieImpl(data, size, out, err, DecodeOptions{}, 0);
+}
+
+bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::string& err,
+                 const DecodeOptions& options) {
+    return decodeMovieImpl(data, size, out, err, options, 0);
+}
+
+static bool decodeMovieImpl(const std::uint8_t* data, std::size_t size, Movie& out,
+                            std::string& err, const DecodeOptions& options, int depth) {
     if (size < 8) { err = "file too small"; return false; }
     // 与 Parser::parse 保持同一套头校验，避免任意以 'F' 开头的字节流进入完整解码。
     const char sig0 = static_cast<char>(data[0]);
@@ -2994,8 +3048,104 @@ bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::st
     { std::vector<const Character*> seen;
       resolveForwardRefs(ctx.movie.frames, ctx.movie.characters, seen, 0); }
     if (!std::getenv("SWF_NO_TWEEN")) expandShapeTweens(ctx.movie.characters);
+    applyTextHints(ctx.movie);
+    resolveImportAssets(ctx.movie, options, depth);
     out = std::move(ctx.movie);
     return true;
+}
+
+// 把 DefineFontAlignZones(73) / CSMTextSettings(74) 的数据挂到字形对象上。
+// 渲染器只拿得到 FontGlyphs，拿不到整个 Movie，所以在解码收尾时把这两类
+// 文本栅格化提示落到字体里（textSettings 允许指向字体、DefineText 或
+// DefineEditText，后两者按它们使用的字体归并）。
+static void applyTextHints(Movie& movie) {
+    auto fontOf = [&movie](std::uint16_t textId) -> std::shared_ptr<FontGlyphs> {
+        auto it = movie.characters.find(textId);
+        if (it == movie.characters.end() || !it->second) return nullptr;
+        const Character& c = *it->second;
+        if (c.font) return c.font;
+        std::uint16_t fontId = 0;
+        if (c.kind == Character::Kind::EditText && c.editText) fontId = c.editText->fontId;
+        else if (c.kind == Character::Kind::Text && c.text && !c.text->glyphs.empty())
+            fontId = c.text->glyphs.front().fontId;
+        if (!fontId) return nullptr;
+        auto fit = movie.characters.find(fontId);
+        if (fit == movie.characters.end() || !fit->second) return nullptr;
+        return fit->second->font;
+    };
+
+    for (const auto& kv : movie.textSettings) {
+        auto f = fontOf(kv.first);
+        if (!f) continue;
+        f->gridFitMode = (kv.second.flags >> 3) & 0x07;   // bits5-3 GridFit
+        f->gridFit = f->gridFitMode != 0;
+        f->csmThickness = kv.second.thickness;
+        f->csmSharpness = kv.second.sharpness;
+    }
+    for (const auto& kv : movie.fontAlignZones) {
+        auto it = movie.characters.find(kv.first);
+        if (it == movie.characters.end() || !it->second || !it->second->font) continue;
+        if (kv.second.empty()) continue;
+        FontGlyphs& f = *it->second->font;
+        f.hasAlignZone = true;
+        f.zoneAlign = kv.second.front().align;
+        f.zoneRange = kv.second.front().range;
+    }
+}
+
+// 解析 ImportAssets(57) / ImportAssets2(71)：读取外部 SWF，按导出名把角色挂到
+// 导入方使用的 cid 上。外部影片自身也可能有导入，由递归解码按 maxImportDepth
+// 限制深度。目标影片自己已定义的角色优先，外部同名 id 不覆盖。
+static void resolveImportAssets(Movie& movie, const DecodeOptions& options, int depth) {
+    if (movie.imports.empty() || !options.loadAsset) return;
+    if (depth >= options.maxImportDepth) return;
+    for (const auto& imp : movie.imports) {
+        if (imp.assets.empty()) continue;
+        std::vector<std::uint8_t> bytes;
+        if (!options.loadAsset(imp.url, bytes) || bytes.size() < 8) continue;
+        Movie ext;
+        std::string e;
+        if (!decodeMovieImpl(bytes.data(), bytes.size(), ext, e, options, depth + 1)) continue;
+        // 导出名 -> 外部影片角色 id。ExportAssets(56) / SymbolClass(77) 都写 symbolClasses。
+        auto findExport = [&ext](const std::string& name) -> std::uint16_t {
+            auto it = ext.symbolClasses.find(name);
+            if (it != ext.symbolClasses.end()) return it->second;
+            // 名字可能带命名空间（如 "com.foo.Bar"），按末段再试一次；再退化为
+            // 大小写不敏感匹配（不同工具导出的名字大小写并不统一）。
+            const std::size_t dot = name.find_last_of('.');
+            if (dot != std::string::npos) {
+                auto it2 = ext.symbolClasses.find(name.substr(dot + 1));
+                if (it2 != ext.symbolClasses.end()) return it2->second;
+            }
+            auto ci = std::find_if(ext.symbolClasses.begin(), ext.symbolClasses.end(),
+                                   [&name](const std::pair<const std::string, std::uint16_t>& kv) {
+                                       if (kv.first.size() != name.size()) return false;
+                                       for (std::size_t i = 0; i < name.size(); ++i)
+                                           if (std::tolower(static_cast<unsigned char>(kv.first[i])) !=
+                                               std::tolower(static_cast<unsigned char>(name[i])))
+                                               return false;
+                                       return true;
+                                   });
+            return ci == ext.symbolClasses.end() ? 0 : ci->second;
+        };
+        for (const auto& a : imp.assets) {
+            const std::uint16_t srcId = findExport(a.second);
+            if (!srcId) continue;
+            auto cit = ext.characters.find(srcId);
+            if (cit != ext.characters.end() && cit->second) {
+                movie.characters[a.first] = cit->second;
+                continue;
+            }
+            auto sit = ext.sounds.find(srcId);
+            if (sit != ext.sounds.end()) movie.sounds[a.first] = sit->second;
+        }
+        // 被导入角色引用的其它角色（精灵的子显示项、按钮状态等）都在外部影片的
+        // 字典里；按 id 一并补入，目标影片已定义的 id 不覆盖。
+        for (const auto& c : ext.characters)
+            if (!movie.characters.count(c.first)) movie.characters[c.first] = c.second;
+        for (const auto& s : ext.sounds)
+            if (!movie.sounds.count(s.first)) movie.sounds[s.first] = s.second;
+    }
 }
 
 // Lossless 位图：format 3(调色板) / 4(15/16bit) / 5(24/32bit)

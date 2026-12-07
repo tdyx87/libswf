@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -341,6 +342,19 @@ struct FontGlyphs {
     std::vector<std::uint8_t> cff;
     // DefineFont4 自带的字体标志（Italic/Bold 与 DefineFont2 的语义一致）
     bool deviceFont = false;
+    // ---- 文本栅格化提示（DefineFontAlignZones 73 / CSMTextSettings 74）----
+    // gridFit：CSMTextSettings 的 GridFit（0=None 1=Pixel 2=SubPixel 3=SubPixelPositioning）。
+    // 非 0 时字形笔位与基线对齐到像素网格，小字号不再出现半像素发虚。
+    bool gridFit = false;
+    int gridFitMode = 0;
+    // CSM Thickness / Sharpness（-1..1）：文本渲染的笔画粗细与边缘锐度。
+    float csmThickness = 0.0f;
+    float csmSharpness = 0.0f;
+    // DefineFontAlignZones 的首个 ZONE（em 单位）：对齐坐标与对齐区范围。
+    // 有对齐区时，基线按 zoneAlign 贴到像素边界（Flash 的 grid-fit 依据）。
+    bool hasAlignZone = false;
+    float zoneAlign = 0.0f;
+    float zoneRange = 0.0f;
 };
 
 // 文本中的一个字形放置（DefineText/Text2 解码结果）
@@ -499,7 +513,27 @@ struct Movie {
     std::shared_ptr<Character> getCharacter(std::uint16_t id) const;
 };
 
+// 外部资源装载回调：把 SWF 引用的外部文件（ImportAssets 的 URL）读成字节流。
+// 返回 false 表示无法解析该 URL（文件缺失等）；解码继续，只是这些角色不可用。
+using AssetLoader = std::function<bool(const std::string& url, std::vector<std::uint8_t>& out)>;
+
+// 从文件路径取所在目录（不含末尾分隔符）；没有分隔符时返回空串。
+std::string directoryOf(const std::string& path);
+// 以 baseDir 为根解析 ImportAssets 的 URL（相对路径按 baseDir 拼接，绝对路径
+// 与 http(s) 原样尝试）的装载器。读不到文件时返回 false。
+AssetLoader makeDirectoryAssetLoader(std::string baseDir);
+
+struct DecodeOptions {
+    // 为空时不做 ImportAssets 的外部装载（纯离线解码）。
+    AssetLoader loadAsset;
+    // 嵌套 ImportAssets 的深度上限，防止互相引用造成无限递归。
+    int maxImportDepth = 4;
+};
+
 // 解码整个 SWF（body 已解压的字节流）。返回是否成功，错误写入 err。
 bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::string& err);
+// 同上，附带外部资源装载回调（ImportAssets / ImportAssets2）。
+bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::string& err,
+                 const DecodeOptions& options);
 
 }  // namespace swf

@@ -76,6 +76,14 @@ public:
     // DefineText：字形轮廓以纯色填充；颜色取自 TEXTRECORD（不经 cx）。
     virtual void drawGlyph(const Shape& glyph, const Matrix& world, const Color& color,
                            const ColorTransform& cx, BlendMode blend, float alpha) = 0;
+    // 同上，附带 CSMTextSettings 的覆盖率整形参数（Gamma=Sharpness，
+    // DilatePx=Thickness）。缺省实现忽略这两个参数，等价于 drawGlyph。
+    virtual void drawGlyphHinted(const Shape& glyph, const Matrix& world, const Color& color,
+                                 const ColorTransform& cx, BlendMode blend, float alpha,
+                                 float covGamma, float covDilatePx) {
+        (void)covGamma; (void)covDilatePx;
+        drawGlyph(glyph, world, color, cx, blend, alpha);
+    }
 
     // DefineEditText：文本排版与字体回退由实现负责（软件端复用 renderEditText）。
     virtual void drawEditText(const EditText& text, const Matrix& world, float alpha) = 0;

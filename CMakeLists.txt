@@ -333,6 +333,14 @@ if(MSVC)
     target_compile_definitions(test_cff PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 add_test(NAME swfparser_cff COMMAND test_cff)
+add_executable(test_import_hints tests/test_import_hints.cpp)
+target_link_libraries(test_import_hints PRIVATE swf_render)
+if(MSVC)
+    target_compile_options(test_import_hints PRIVATE /W3 /utf-8)
+    target_compile_definitions(test_import_hints PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME swfparser_import_hints COMMAND test_import_hints)
+
 
 # PlaceObject3(tag 70) PlaceFlag2 位定义与字段顺序测试
 add_executable(test_placeobject3 tests/test_placeobject3.cpp)

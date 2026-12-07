@@ -407,6 +407,12 @@ struct FillAccum {
     // 交织存放让累积与合成都只碰一条 cache line（原来 rgb/wsum 分成两个数组）。
     std::vector<float> px;
     std::vector<int> rmin, rmax;   // 按**设备行号**（绝对 y）记录写过的 x 范围
+    // 文本覆盖率整形（CSMTextSettings）：gamma 对应 Sharpness，dilatePx 对应
+    // Thickness（正=膨胀加粗、负=腐蚀变细）。covSolid 为文本的单一实色，
+    // 重塑后的像素按它重建预乘累积值；非文本填充保持 nullptr。
+    float covGamma = 1.0f;
+    float covDilatePx = 0.0f;
+    const Color* covSolid = nullptr;
 
     void begin(int bx0, int by0, int bx1, int by1) {
         x0 = bx0; y0 = by0;
@@ -442,8 +448,53 @@ struct FillAccum {
         p[2] += c.b * a;
         p[3] += a;
     }
+    // 覆盖率后处理：先按 Thickness 做 3x3 覆盖率膨胀/腐蚀（小数半径按权重
+    // 插值），再按 Sharpness 的 gamma 收紧边缘，最后重建预乘累积值。
+    void shapeCoverage() {
+        if (covGamma == 1.0f && covDilatePx == 0.0f) return;
+        const std::size_t n = static_cast<std::size_t>(w) * h;
+        std::vector<float> a(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const float v = px[i * 4 + 3];
+            a[i] = v > 1.0f ? 1.0f : (v > 0.0f ? v : 0.0f);
+        }
+        const bool grow = covDilatePx > 0.0f;
+        float t = grow ? covDilatePx : -covDilatePx;
+        if (t > 1.0f) t = 1.0f;
+        for (int ly = 0; ly < h; ++ly) {
+            for (int lx = 0; lx < w; ++lx) {
+                const std::size_t i = static_cast<std::size_t>(ly) * w + lx;
+                float v = a[i];
+                if (t > 0.0f) {
+                    float m = v;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (!dx && !dy) continue;
+                            const int nx = lx + dx, ny = ly + dy;
+                            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                            const float q = a[static_cast<std::size_t>(ny) * w + nx];
+                            m = grow ? (q > m ? q : m) : (q < m ? q : m);
+                        }
+                    v += (m - v) * t;
+                }
+                if (covGamma != 1.0f) v = std::pow(v, covGamma);
+                if (v > 1.0f) v = 1.0f;
+                float* p = &px[i * 4];
+                if (v <= 0.0f) { p[0] = p[1] = p[2] = p[3] = 0.0f; continue; }
+                if (covSolid) {
+                    p[0] = covSolid->r * v; p[1] = covSolid->g * v; p[2] = covSolid->b * v;
+                } else {
+                    const float old = p[3];
+                    if (old > 1e-6f) { const float k = v / old; p[0] *= k; p[1] *= k; p[2] *= k; }
+                }
+                p[3] = v;
+            }
+        }
+    }
     // 一次性合成到目标缓冲（覆盖率取各填充的并集，饱和到 1），然后清空写过的像素。
     void composite(std::uint8_t* buf, int W, int H) {
+        shapeCoverage();
+        covGamma = 1.0f; covDilatePx = 0.0f; covSolid = nullptr;
         for (int y = y0; y < y0 + h; ++y) {
             const int a = rmin[y], b = rmax[y];
             if (a > b) continue;
@@ -1642,6 +1693,47 @@ static float kerningUnits(const FontGlyphs& fg, std::uint32_t prev, std::uint32_
 // 文本框排版（DefineEditText）：字体/边界/对齐/边距/缩进/行距全部取自 SWF 字段，
 // 字形缩放按字体的 EM square，度量由上面的算法给出。
 // 软件光栅器与 GPU sink 共用这一份排版，避免两边的字形位置/字号/折行分叉。
+// ---- DefineFontAlignZones / CSMTextSettings 的栅格化应用 ----
+// grid-fit：把字形在设备空间的原点吸附到像素网格。Pixel(1) 吸附整像素，
+// SubPixel(2)/SubPixelPositioning(3) 水平保留 1/3 像素定位、垂直仍吸附整像素。
+// 有对齐区时先用 zone.align（em 比例、基线以上为正）把横笔画对齐到像素行，
+// 位移限制在 zone.range 内，避免把整行文字拉歪。
+static void snapTextGlyph(const FontGlyphs& fg, Matrix& gm) {
+    if (!fg.gridFit) return;
+    const float emPx = std::fabs(gm.sy) *
+        static_cast<float>(fg.unitsPerEm > 0 ? fg.unitsPerEm : kFontEmSquare);
+    if (fg.hasAlignZone && emPx > 0.0f) {
+        const float ref = gm.ty - fg.zoneAlign * emPx;
+        float d = std::round(ref) - ref;
+        const float lim = std::fabs(fg.zoneRange) * emPx;
+        if (lim > 0.0f) { if (d > lim) d = lim; else if (d < -lim) d = -lim; }
+        gm.ty += d;
+    }
+    const float stepX = fg.gridFitMode >= 2 ? (1.0f / 3.0f) : 1.0f;
+    gm.tx = std::round(gm.tx / stepX) * stepX;
+    gm.ty = std::round(gm.ty);
+}
+
+// CSMTextSettings 的 Thickness / Sharpness -> 覆盖率整形参数。Thickness 的正负
+// 决定膨胀/腐蚀的像素半径（负值让笔画变细），Sharpness 作覆盖率的 gamma。
+// 两者都按 em 高度归一，与字号无关。
+static void csmCoverage(const FontGlyphs& fg, float emPx, float& gamma, float& dilatePx) {
+    gamma = 1.0f;
+    dilatePx = 0.0f;
+    float t = fg.csmThickness;
+    if (t > 1.0f) t /= 200.0f;                 // Flash IDE 的 0..200 刻度
+    if (t != 0.0f && emPx > 0.0f) {
+        dilatePx = t * emPx * 0.05f;
+        if (dilatePx > 1.5f) dilatePx = 1.5f;
+        if (dilatePx < -1.5f) dilatePx = -1.5f;
+    }
+    if (fg.csmSharpness != 0.0f) {
+        gamma = 1.0f + 0.75f * fg.csmSharpness;
+        if (gamma < 0.25f) gamma = 0.25f;
+        if (gamma > 4.0f) gamma = 4.0f;
+    }
+}
+
 static void layoutEditTextCore(const EditText& et, const Matrix& world,
                               const std::map<std::uint16_t, std::shared_ptr<Character>>& dict,
                               std::vector<EditTextGlyph>& out) {
@@ -1744,6 +1836,7 @@ static void layoutEditTextCore(const EditText& et, const Matrix& world,
                 EditTextGlyph g;
                 g.shape = c.shape; g.font = &fg; g.code = c.code;
                 g.matrix = world.post(st);
+                snapTextGlyph(fg, g.matrix);
                 out.push_back(g);
             } else if (!c.space) {
                 Matrix st; st.sx = tm.deviceScale; st.sy = tm.deviceScale;
@@ -1751,6 +1844,7 @@ static void layoutEditTextCore(const EditText& et, const Matrix& world,
                 EditTextGlyph g;
                 g.shape = nullptr; g.font = &fg; g.code = c.code;
                 g.device = world.post(st);
+                snapTextGlyph(fg, g.device);
                 out.push_back(g);
             }
             x += c.adv + (c.space ? extra : 0.0f);
@@ -1765,7 +1859,8 @@ static void layoutEditTextCore(const EditText& et, const Matrix& world,
 // 2) 垂直子扫描线数取 aaYTextSamples()（比普通图形更密）：小字形上每像素的
 //    垂直量化误差都直接吃掉笔画缝隙。
 static void fillTextShape(const Shape& shape, const Matrix& M, const Paint& p,
-                          std::uint8_t* buf, int W, int H, float alpha, BlendMode bm) {
+                          std::uint8_t* buf, int W, int H, float alpha, BlendMode bm,
+                          float covGamma = 1.0f, float covDilatePx = 0.0f) {
     if (shape.fillStyles.empty()) return;
     float lx0 = 1e9f, ly0 = 1e9f, lx1 = -1e9f, ly1 = -1e9f;
     for (std::size_t i = 0; i < shape.fillStyles.size(); ++i) {
@@ -1802,11 +1897,53 @@ static void fillTextShape(const Shape& shape, const Matrix& M, const Paint& p,
     static thread_local FillAccum accum;
     FillAccum& acc = accum;
     acc.begin(bx0, by0, bx1, by1);
+    const Color solid = p.cx.apply(p.solid);
+    acc.covGamma = covGamma;
+    acc.covDilatePx = covDilatePx;
+    acc.covSolid = (p.kind == FillKind::Solid && (covGamma != 1.0f || covDilatePx != 0.0f))
+                       ? &solid : nullptr;
     Matrix Minv;
     M.invert(Minv);
     const int subs = aaYTextSamples();
     for (std::size_t i = 0; i < shape.fillStyles.size(); ++i)
         fillStyleOf(shape, i, M, Minv, p, buf, W, H, alpha, bm, &acc, subs);
+    acc.composite(buf, W, H);
+}
+
+// 设备字体（GDI 轮廓）文本的栅格化：走与嵌入字形相同的覆盖率累积/整形，
+// 只是轮廓来源不同，且不需要逐样式拆分。
+static void fillTextContours(const std::vector<Contour>& contours, const Matrix& M,
+                             const Paint& p, std::uint8_t* buf, int W, int H, float alpha,
+                             float covGamma, float covDilatePx) {
+    if (contours.empty()) return;
+    Matrix Minv; M.invert(Minv);
+    if (covGamma == 1.0f && covDilatePx == 0.0f) {
+        fillContours(contours, M, Minv, p, buf, W, H, alpha, BlendMode::Normal, nullptr,
+                     aaYTextSamples());
+        return;
+    }
+    float fx0 = 1e9f, fy0 = 1e9f, fx1 = -1e9f, fy1 = -1e9f;
+    for (const auto& ct : contours)
+        for (std::size_t k = 0; k < ct.xs.size(); ++k) {
+            float X, Y; M.apply(ct.xs[k], ct.ys[k], X, Y);
+            fx0 = std::min(fx0, X); fy0 = std::min(fy0, Y);
+            fx1 = std::max(fx1, X); fy1 = std::max(fy1, Y);
+        }
+    if (fx0 > fx1 || fy0 > fy1) return;
+    const int bx0 = std::max(0, static_cast<int>(std::floor(fx0)) - 2);
+    const int by0 = std::max(0, static_cast<int>(std::floor(fy0)) - 2);
+    const int bx1 = std::min(W - 1, static_cast<int>(std::ceil(fx1)) + 2);
+    const int by1 = std::min(H - 1, static_cast<int>(std::ceil(fy1)) + 2);
+    if (bx0 > bx1 || by0 > by1) return;
+    static thread_local FillAccum accum;
+    FillAccum& acc = accum;
+    acc.begin(bx0, by0, bx1, by1);
+    const Color solid = p.cx.apply(p.solid);
+    acc.covGamma = covGamma;
+    acc.covDilatePx = covDilatePx;
+    acc.covSolid = &solid;
+    fillContours(contours, M, Minv, p, buf, W, H, alpha, BlendMode::Normal, &acc,
+                 aaYTextSamples());
     acc.composite(buf, W, H);
 }
 
@@ -1819,15 +1956,21 @@ static void renderEditText(const EditText& et, const Matrix& world,
     if (glyphs.empty()) return;
     Paint p; p.kind = FillKind::Solid; p.solid = et.color;
     for (const auto& g : glyphs) {
+        float gamma = 1.0f, dilate = 0.0f;
+        if (g.font) {
+            const Matrix& dm = g.shape ? g.matrix : g.device;
+            const float emPx = std::fabs(dm.sy) *
+                static_cast<float>(g.font->unitsPerEm > 0 ? g.font->unitsPerEm : kFontEmSquare);
+            csmCoverage(*g.font, emPx, gamma, dilate);
+        }
         if (g.shape) {
-            fillTextShape(*g.shape, g.matrix, p, buf, W, H, alpha, BlendMode::Normal);
+            fillTextShape(*g.shape, g.matrix, p, buf, W, H, alpha, BlendMode::Normal,
+                          gamma, dilate);
         } else if (g.font) {
 #ifdef _WIN32
             const auto& dg = deviceGlyph(g.font->name, g.code, g.font->italic, g.font->bold);
-            if (dg.found) {
-                Matrix Minv; g.device.invert(Minv);
-                fillContours(dg.contours, g.device, Minv, p, buf, W, H, alpha, BlendMode::Normal);
-            }
+            if (dg.found)
+                fillTextContours(dg.contours, g.device, p, buf, W, H, alpha, gamma, dilate);
 #endif
         }
     }
@@ -2165,12 +2308,18 @@ public:
 
     void drawGlyph(const Shape& glyph, const Matrix& world, const Color& color,
                    const ColorTransform& cx, BlendMode blend, float alpha) override {
+        drawGlyphHinted(glyph, world, color, cx, blend, alpha, 1.0f, 0.0f);
+    }
+
+    void drawGlyphHinted(const Shape& glyph, const Matrix& world, const Color& color,
+                         const ColorTransform& cx, BlendMode blend, float alpha,
+                         float covGamma, float covDilatePx) override {
         if (!m_buf) return;
         Paint p;
         p.kind = FillKind::Solid;
         p.solid = color;
         p.cx = cx;
-        fillTextShape(glyph, world, p, m_buf, m_W, m_H, alpha, blend);
+        fillTextShape(glyph, world, p, m_buf, m_W, m_H, alpha, blend, covGamma, covDilatePx);
     }
 
     void drawEditText(const EditText& text, const Matrix& world, float alpha) override {
@@ -2559,7 +2708,12 @@ void renderItemIntoSink(IDisplayListSink& sink, const DisplayItem& item, const M
             // 字体带 Italic 标志：在字形空间叠加合成斜切（x' = x - k*y，再经文本矩阵）。
             if (fg.italic) gm.r0 = (tm.r0 - kFlashSyntheticItalicShear * tm.sx) * gs_;
             gm.tx = gx; gm.ty = gy;
-            sink.drawGlyph(*gs, gm, tg.color, cx, bm, alpha);
+            snapTextGlyph(fg, gm);
+            float gamma = 1.0f, dilate = 0.0f;
+            csmCoverage(fg, std::fabs(gm.sy) *
+                            static_cast<float>(fg.unitsPerEm > 0 ? fg.unitsPerEm : kFontEmSquare),
+                        gamma, dilate);
+            sink.drawGlyphHinted(*gs, gm, tg.color, cx, bm, alpha, gamma, dilate);
         }
     } else if (item.character->kind == Character::Kind::EditText && item.character->editText) {
         // 文本框：运行时写入的 text / TextFormat 覆盖 tag 的初始文本与格式。
