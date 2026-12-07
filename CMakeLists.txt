@@ -64,6 +64,7 @@ add_library(swf_render
     src/Render.cpp
     src/GpuBlur.cpp
     src/Abc.cpp
+    src/Cff.cpp
     src/Avm2Opcodes.cpp
     src/Fvm.cpp
     src/Avm1.cpp
@@ -323,6 +324,15 @@ if(MSVC)
     target_compile_definitions(test_tag_abc PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 add_test(NAME swfparser_tag_abc COMMAND test_tag_abc)
+
+# CFF / Type2 轮廓解析（DefineFont4）
+add_executable(test_cff tests/test_cff.cpp)
+target_link_libraries(test_cff PRIVATE swf_render)
+if(MSVC)
+    target_compile_options(test_cff PRIVATE /W3 /utf-8)
+    target_compile_definitions(test_cff PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME swfparser_cff COMMAND test_cff)
 
 # PlaceObject3(tag 70) PlaceFlag2 位定义与字段顺序测试
 add_executable(test_placeobject3 tests/test_placeobject3.cpp)

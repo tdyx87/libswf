@@ -15,6 +15,7 @@
 
 #include "swf/BitReader.hpp"
 #include "swf/ByteView.hpp"
+#include "swf/Cff.hpp"
 #include "swf/Decompress.hpp"
 #include "swf/FFmpeg.hpp"   // 跨平台视频解码（H.263/VP6/AVC）
 #include "swf/TagReader.hpp"
@@ -2936,6 +2937,17 @@ bool decodeMovie(const std::uint8_t* data, std::size_t size, Movie& out, std::st
         fg->bold = (flags & 0x04) != 0;
         fg->hasCff = (flags & 0x01) != 0;
         if (fg->hasCff) fg->cff.assign(bv.current(), bv.current() + bv.remaining());
+        // DefineFont4 的内嵌 CFF：解析成字形轮廓，文本渲染可直接使用。
+        // 解析失败时保留原始 cff，回退到设备字体/字形缺失路径。
+        if (fg->hasCff && !fg->cff.empty()) {
+            cff::Font cf;
+            std::string cerr;
+            if (cff::parse(fg->cff.data(), fg->cff.size(), cf, cerr)) {
+                fg->shapes = std::move(cf.glyphs);
+                fg->unitsPerEm = static_cast<int>(cf.unitsPerEm + 0.5f);
+                fg->glyphsInTwips = false;
+            }
+        }
         auto ch = std::make_shared<Character>();
         ch->kind = Character::Kind::Font;
         ch->font = std::move(fg);

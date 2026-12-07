@@ -1916,3 +1916,19 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
   trait 属性，断言 unparsedTags 为空且 ABC 恰好消费完整缓冲；ctest 26/26 通过；swf..swf5 --inspect
   均为 unparsed: 0、ABC trailing=0。
 
+## FIX-2026-046 DefineFont4 的 CFF 轮廓解析 + DefineBinaryData 暴露为 AS3 ByteArray
+
+- 新增 `src/Cff.cpp` / `include/swf/Cff.hpp`：CFF INDEX、Top/Private DICT（含实数 BCD、
+  FontMatrix、Subrs）、CharStrings INDEX 与 Type2 charstring 解释器（rmoveto/lineto/
+  rrcurveto/hh/vh/hv/vv、callsubr/callgsubr、hintmask、flex 系列、常用算术），
+  三次贝塞尔按平坦度递归细分成折线轮廓，产出 `Shape`（fillPaths + fillEdges + bounds）。
+- `DefineFont4(91)` handler 解析 CFF 后写入 `FontGlyphs.shapes`、`unitsPerEm`，
+  文本渲染可直接按字形索引绘制；解析失败保留原始 cff 并回退设备字体路径。
+- `DefineBinaryData(87)` 导出的 SymbolClass 类：`new AssetClass()` 现在得到内容为该角色
+  负载的 ByteArray（此前恒为空），AS3 可直接 readByte/position 读取。
+- 说明：DefineFontAlignZones/CSMTextSettings 已解析入库，但其语义是设备字体 grid-fit/
+  描边参数，软件光栅器按轮廓填充，没有对应的 hinting 阶段；ImportAssets 也已解析入库，
+  跨 SWF 资源装载需要原始文件路径（Player::load 只有字节流），未在本次伪造实现。
+- 验证：新增 tests/test_cff.cpp（最小 CFF + 端到端 DefineFont4 接线 + 截断拒绝），
+  tests/test_tag_abc.cpp 增加 SymbolClass 二进制资产 → ByteArray 断言；ctest 27/27 通过。
+

@@ -2685,6 +2685,15 @@ Value Vm::constructObject(const Value& cls, const std::vector<Value>& cargs) {
         // DefineSound，直接记到实例上，Sound.play 时不必再靠类名字符串反查。
         else if (movie_.sounds.find(sc->second) != movie_.sounds.end())
             inst->props["$soundId"] = Value::intg(sc->second);
+        // DefineBinaryData 导出的类（`[Embed]`/SymbolClass 资产）：实例本身就是
+        // 一个 ByteArray，内容为该角色的二进制负载。此前 `new AssetClass()`
+        // 得到空 ByteArray，读取资源恒为 0 字节。
+        else {
+            auto bit = movie_.characters.find(sc->second);
+            if (bit != movie_.characters.end() && bit->second &&
+                bit->second->kind == Character::Kind::Binary && bit->second->binary)
+                inst->bytes = std::make_shared<std::vector<std::uint8_t>>(*bit->second->binary);
+        }
     }
     // 执行实例构造函数
     if (cls.kind == VKind::Object && cls.obj && cls.obj->instanceIndex >= 0 &&

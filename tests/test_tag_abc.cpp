@@ -153,6 +153,11 @@ int main() {
         for (int k = 0; k < 32; ++k) d.push_back(static_cast<std::uint8_t>(k));
         writeTag(body, 93, d);
     }
+    {   // SymbolClass(76)：把二进制资产 9 导出为类名 "Asset"
+        std::vector<std::uint8_t> d = {1, 0, 9, 0};
+        str(d, "Asset");
+        writeTag(body, 76, d);
+    }
     writeTag(body, 1, {});    // ShowFrame
     writeTag(body, 0, {});    // End
 
@@ -200,6 +205,19 @@ int main() {
     check(!movie.frames.empty() && movie.frames[0].items.size() == 1 &&
           movie.frames[0].items[0].depth == 5 && movie.frames[0].items[0].tabIndex == 7,
           "SetTabIndex applied to placed object");
+
+    // ---- DefineBinaryData 导出类 -> AS3 ByteArray ----
+    {
+        static swf::abc::AbcFile emptyAbc;
+        swf::fvm::Vm vm(emptyAbc, movie);
+        vm.run();
+        auto clsObj = vm.newObject(swf::fvm::ObjKind::Class, "Asset");
+        auto inst = vm.constructObject(swf::fvm::Value::object(clsObj), {});
+        check(inst.kind == swf::fvm::VKind::Object && inst.obj && inst.obj->bytes &&
+              inst.obj->bytes->size() == 2 &&
+              (*inst.obj->bytes)[0] == 'A' && (*inst.obj->bytes)[1] == 'B',
+              "DefineBinaryData class instantiates as ByteArray with payload");
+    }
 
     // ---------------- ABC 侧 ----------------
     AbcWriter w;
