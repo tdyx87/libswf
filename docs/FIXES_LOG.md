@@ -1983,3 +1983,25 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
 - 验证：`tests/test_import_hints.cpp` 新增 `testRuntimeTextFieldHints` —— 构造带对齐区的
   字体与运行时 TextField（非整数笔位），验证 GridFit 吸附与对齐区位移都实际改变渲染像素；
   ctest 全部通过。
+
+
+
+## FIX-2026-049 CSMTextSettings 的 Thickness/Sharpness 接入 AVM2 运行时 TextField
+
+FIX-2026-048 让运行时 TextField 用上了 DefineFontAlignZones 的 grid-fit/对齐区，但
+CSMTextSettings(74) 的 Thickness/Sharpness 覆盖率整形仍只在 tag 级 DefineText/
+DefineEditText 的软件光栅路径生效（`csmCoverage` + `fillTextShape`/`fillTextContours`）。
+AS3 动态文本的 Thickness/Sharpness 因此被忽略。
+
+- `renderDynamicText`（运行时 TextField 的软件光栅器，纯文本与 htmlText run 两条路径）
+  在每个字形落笔前按 `csmCoverage(*fg, emPx, gamma, dilate)` 求出覆盖率整形参数，其中
+  `emPx = |gm.sy| * unitsPerEm`，与 tag 级文本完全一致（Thickness 的正负决定膨胀/腐蚀
+  的像素半径并做 ±1.5px 限幅，Sharpness 作覆盖率 gamma 并限幅 0.25..4）。
+- 嵌入字形改走 `fillTextShape`、设备字体（GDI 轮廓）改走 `fillTextContours`，与 tag 级
+  文本共用同一套覆盖率累积/整形实现；未设置 Thickness/Sharpness 时参数为 1.0/0，两条
+  函数分别退化为原先的 `fillStyleOf`/`fillContours`，输出不变。
+- 只接入软件光栅路径；GPU sink（`drawGlyph`/`drawGlyphHinted`）仍只做 grid-fit，覆盖率
+  整形需要在 GPU 端另加。
+- 验证：`tests/test_import_hints.cpp` 的 `testRuntimeTextFieldHints` 追加断言 —— 同一
+  运行时 TextField 上正 Thickness 使墨迹像素变多、负 Thickness 使其变少、Sharpness 改变
+  抗锯齿边缘；ctest 28/28 通过。

@@ -317,6 +317,28 @@ static void testRuntimeTextFieldHints() {
     std::vector<std::uint8_t> zoned;
     render(zoned);
     check(zoned != fit, "runtime TextField align zone shifts the glyph to the pixel row");
+
+    // CSMTextSettings 的 Thickness/Sharpness：运行时软件光栅路径同样做覆盖率整形。
+    font->gridFit = false;
+    font->gridFitMode = 0;
+    font->hasAlignZone = false;
+    std::vector<std::uint8_t> thin;
+    render(thin);
+    font->csmThickness = 1.0f;          // em 比例 -> 约 1px 膨胀
+    std::vector<std::uint8_t> thick;
+    render(thick);
+    check(inkPixels(thick) > inkPixels(thin),
+          "runtime TextField positive CSM thickness thickens strokes");
+    font->csmThickness = -1.0f;         // 腐蚀让笔画变细
+    std::vector<std::uint8_t> eroded;
+    render(eroded);
+    check(inkPixels(eroded) < inkPixels(thin),
+          "runtime TextField negative CSM thickness thins strokes");
+    font->csmThickness = 0.0f;
+    font->csmSharpness = 1.0f;
+    std::vector<std::uint8_t> sharp;
+    render(sharp);
+    check(sharp != thin, "runtime TextField CSM sharpness changes anti-aliased edges");
 }
 
 int main() {

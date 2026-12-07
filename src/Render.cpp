@@ -3680,14 +3680,17 @@ static void renderDynamicText(const fvm::DisplayObject& d, const Matrix& world,
                 Matrix mt; mt.tx = penX; mt.ty = lineTop + ascent;
                 Matrix gm = world.post(ms).post(mt);
                 snapTextGlyph(*c.fg, gm);   // 运行时 TextField 同样按字体对齐区做 grid-fit
-                Matrix Minv; gm.invert(Minv);
+                // CSMTextSettings 的 Thickness/Sharpness 覆盖率整形（与 tag 级文本同一套）。
+                float gamma = 1.0f, dilate = 0.0f;
+                csmCoverage(*c.fg, std::fabs(gm.sy) *
+                                static_cast<float>(c.fg->unitsPerEm > 0 ? c.fg->unitsPerEm : kFontEmSquare),
+                            gamma, dilate);
                 if (c.shape) {
-                    for (std::size_t si = 0; si < c.shape->fillStyles.size(); ++si)
-                        fillStyleOf(*c.shape, si, gm, Minv, cp, buf, W, H, alpha, BlendMode::Normal);
+                    fillTextShape(*c.shape, gm, cp, buf, W, H, alpha, BlendMode::Normal, gamma, dilate);
 #ifdef _WIN32
                 } else if (c.code != ' ') {
                     const auto& dg = deviceGlyph(c.fg->name, c.code, c.fg->italic, c.fg->bold);
-                    if (dg.found) fillContours(dg.contours, gm, Minv, cp, buf, W, H, alpha, BlendMode::Normal);
+                    if (dg.found) fillTextContours(dg.contours, gm, cp, buf, W, H, alpha, gamma, dilate);
 #endif
                 }
                 if (c.underline) {
@@ -3773,14 +3776,17 @@ static void renderDynamicText(const fvm::DisplayObject& d, const Matrix& world,
             Matrix mt; mt.tx = penX; mt.ty = penY + tm.ascent;
             Matrix gm = world.post(ms).post(mt);
             snapTextGlyph(*fg, gm);     // 运行时 TextField 同样按字体对齐区做 grid-fit
-            Matrix Minv; gm.invert(Minv);
+            // CSMTextSettings 的 Thickness/Sharpness 覆盖率整形（与 tag 级文本同一套）。
+            float gamma = 1.0f, dilate = 0.0f;
+            csmCoverage(*fg, std::fabs(gm.sy) *
+                            static_cast<float>(fg->unitsPerEm > 0 ? fg->unitsPerEm : kFontEmSquare),
+                        gamma, dilate);
             if (c.gs) {
-                for (std::size_t i = 0; i < c.gs->fillStyles.size(); ++i)
-                    fillStyleOf(*c.gs, i, gm, Minv, p, buf, W, H, alpha, BlendMode::Normal);
+                fillTextShape(*c.gs, gm, p, buf, W, H, alpha, BlendMode::Normal, gamma, dilate);
 #ifdef _WIN32
             } else {
                 const auto& dg = deviceGlyph(fg->name, c.code, fg->italic, fg->bold);
-                if (dg.found) fillContours(dg.contours, gm, Minv, p, buf, W, H, alpha, BlendMode::Normal);
+                if (dg.found) fillTextContours(dg.contours, gm, p, buf, W, H, alpha, gamma, dilate);
 #endif
             }
             penX += c.adv;
