@@ -5,6 +5,7 @@
 // 2) 手工构造 Movie（字体 + DefineText），验证 grid-fit 与 thickness 实际改变
 //    渲染像素，而不是只解析入库。
 #include "swf/Decoder.hpp"
+#include "swf/Fvm.hpp"
 #include "swf/Render.hpp"
 
 #include <algorithm>
@@ -268,9 +269,60 @@ static void testTextHints() {
     check(sharp != thin, "CSM sharpness changes anti-aliased edges");
 }
 
+// AVM2 运行时 TextField（AS3 设置 .text）走的是 renderDynamicText 这套排版，
+// 与 tag 级 DefineText 不同；这里验证同一字体上的对齐区同样把字形吸到像素行。
+static void testRuntimeTextFieldHints() {
+    swf::Movie movie;
+    movie.frameSize = {0, 0, 4000, 2000};   // 200x100 px
+    auto font = std::make_shared<swf::FontGlyphs>();
+    font->name = "ZoneFont";
+    font->unitsPerEm = 1024;
+    font->shapes.push_back(squareGlyph(0, -800, 1024, 0));
+    font->advances.push_back(1024);
+    font->codeToGlyph[65] = 0;             // 'A' -> 字形 0
+    auto fontChar = std::make_shared<swf::Character>();
+    fontChar->kind = swf::Character::Kind::Font;
+    fontChar->font = font;
+    movie.characters[1] = fontChar;
+
+    auto d = std::make_shared<swf::fvm::DisplayObject>();
+    d->kind = swf::fvm::ObjKind::TextField;
+    d->hasText = true;
+    d->textData = "A";
+    d->textFont = "ZoneFont";
+    d->textSize = 20;
+    d->x = 5.35;                            // 非整数设备位置的笔位
+    d->y = 5.5;                             // 基线落在像素内 ~.6 处，对齐区吸附会改变取整后的行
+
+    const int W = 200, H = 100;
+    swf::Matrix parent; parent.sx = parent.sy = 1.0f / 20.0f;   // twips -> px
+    auto render = [&](std::vector<std::uint8_t>& out) {
+        out.assign(static_cast<std::size_t>(W) * H * 4, 255);
+        swf::renderRuntimeObject(d, parent, movie, out.data(), W, H, 0);
+    };
+
+    std::vector<std::uint8_t> base;
+    render(base);
+    check(inkPixels(base) > 0, "runtime TextField renders glyph ink");
+
+    font->gridFit = true;
+    font->gridFitMode = 1;
+    std::vector<std::uint8_t> fit;
+    render(fit);
+    check(fit != base, "runtime TextField GridFit=Pixel snaps the glyph origin");
+
+    font->hasAlignZone = true;
+    font->zoneAlign = 0.37f;
+    font->zoneRange = 0.5f;
+    std::vector<std::uint8_t> zoned;
+    render(zoned);
+    check(zoned != fit, "runtime TextField align zone shifts the glyph to the pixel row");
+}
+
 int main() {
     testImportAssets();
     testTextHints();
+    testRuntimeTextFieldHints();
     std::printf("\nImportAssets / text hint test: %s (%d failures)\n",
                 g_fail ? "FAILED" : "OK", g_fail);
     return g_fail ? 1 : 0;

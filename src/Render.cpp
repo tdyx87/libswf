@@ -3679,6 +3679,7 @@ static void renderDynamicText(const fvm::DisplayObject& d, const Matrix& world,
                 Matrix ms; ms.sx = gsScale; ms.sy = gsScale;
                 Matrix mt; mt.tx = penX; mt.ty = lineTop + ascent;
                 Matrix gm = world.post(ms).post(mt);
+                snapTextGlyph(*c.fg, gm);   // 运行时 TextField 同样按字体对齐区做 grid-fit
                 Matrix Minv; gm.invert(Minv);
                 if (c.shape) {
                     for (std::size_t si = 0; si < c.shape->fillStyles.size(); ++si)
@@ -3771,6 +3772,7 @@ static void renderDynamicText(const fvm::DisplayObject& d, const Matrix& world,
             Matrix ms; ms.sx = gsScale; ms.sy = gsScale;
             Matrix mt; mt.tx = penX; mt.ty = penY + tm.ascent;
             Matrix gm = world.post(ms).post(mt);
+            snapTextGlyph(*fg, gm);     // 运行时 TextField 同样按字体对齐区做 grid-fit
             Matrix Minv; gm.invert(Minv);
             if (c.gs) {
                 for (std::size_t i = 0; i < c.gs->fillStyles.size(); ++i)
@@ -5556,6 +5558,7 @@ static void renderPlainDynamicTextToSink(IDisplayListSink& sink, const fvm::Disp
                 Matrix ms; ms.sx = gsScale; ms.sy = gsScale;
                 Matrix mt; mt.tx = penX; mt.ty = penY + tm.ascent;
                 Matrix gm = world.post(ms).post(mt);
+                snapTextGlyph(*fg, gm);   // 运行时 TextField 同样按字体对齐区做 grid-fit
                 sink.drawGlyph(*c.gs, gm, col, noCx, BlendMode::Normal, alpha);
             }
             penX += c.adv;
@@ -5663,7 +5666,9 @@ static void renderDynamicTextToSink(IDisplayListSink& sink, const fvm::DisplayOb
             if (c.shape) {
                 Matrix ms; ms.sx = gsScale; ms.sy = gsScale;
                 Matrix mt; mt.tx = penX; mt.ty = ty;
-                sink.drawGlyph(*c.shape, world.post(ms).post(mt), col, noCx, BlendMode::Normal, alpha);
+                Matrix gm = world.post(ms).post(mt);
+                snapTextGlyph(*c.fg, gm);   // 运行时 TextField 同样按字体对齐区做 grid-fit
+                sink.drawGlyph(*c.shape, gm, col, noCx, BlendMode::Normal, alpha);
             }
             if (c.underline) {
                 Shape sh; sh.usesWinding = true;

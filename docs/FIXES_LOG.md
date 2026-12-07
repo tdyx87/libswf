@@ -1964,3 +1964,22 @@ Flash 语义是：普通 `addChild` 的子对象位于显示列表末尾（即�
   Thickness 加粗/变细与 Sharpness 都实际改变渲染像素；ctest 28/28 通过（含 real_swf
   像素回归）。
 
+
+
+## FIX-2026-048 DefineFontAlignZones 的对齐区接入 AVM2 运行时 TextField
+
+对齐区此前只作用于 tag 级 DefineText/DefineEditText（排版时调用 `snapTextGlyph`），AS3
+`new TextField` / `tf.text` 走的是 `renderDynamicText` 系列排版，字形矩阵直接由笔位生成，
+没有应用字体上的对齐区，同一字体在动态文本里仍是半像素发虚。
+
+- `renderDynamicText`（软件光栅器的纯文本与 htmlText run 两条路径）在构造字形矩阵后调用
+  `snapTextGlyph(*fg, gm)`，与 tag 级文本共用同一套语义：GridFit=Pixel/SubPixel 的笔位
+  吸附、SubPixelPositioning 的 1/3 像素步进，以及有对齐区时按 `zoneAlign` 把基线贴到
+  像素行（位移限制在 `zoneRange` 内）。
+- `renderPlainDynamicTextToSink` / `renderDynamicTextToSink`（GPU sink 共享的运行时文本
+  路径）同样在 `drawGlyph` 前吸附，软件与 GPU 两端的动态文本位置保持一致。
+- 设备字体回退（字体无嵌入字形）沿用同一 `FontGlyphs`；其 gridFit 默认关闭，吸附为空
+  操作，不改变未声明 hint 的字体输出。
+- 验证：`tests/test_import_hints.cpp` 新增 `testRuntimeTextFieldHints` —— 构造带对齐区的
+  字体与运行时 TextField（非整数笔位），验证 GridFit 吸附与对齐区位移都实际改变渲染像素；
+  ctest 全部通过。
