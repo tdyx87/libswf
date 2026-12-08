@@ -7782,7 +7782,12 @@ void Vm::applyTimelineFrame(const std::shared_ptr<DisplayObject>& d, int frameIn
     d->timelineBuilding = true;
     const std::vector<Frame>* frames = nullptr;
     if (d->characterId == 0) {
-        frames = &movie_.frames;
+        // 只有文档类根（主时间轴实例，没有父级）才按主时间轴帧建子对象。
+        // 脚本 new Sprite()/new Loader() 得到的是 characterId==0 的普通对象，
+        // 本身没有时间轴；此前一律落到主时间轴分支，addChild 时被塞进主时间轴
+        // 的放置记录（swf4.swf：《动物收容所》开场里那个空 Sprite 被挂上主
+        // 时间轴的粉色爪印底 308，整帧被盖住，表现为卡在加载屏、游戏进不去）。
+        if (!d->parent) frames = &movie_.frames;
     } else {
         auto it = movie_.characters.find(d->characterId);
         if (it != movie_.characters.end() && it->second &&

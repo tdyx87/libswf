@@ -2005,3 +2005,25 @@ AS3 动态文本的 Thickness/Sharpness 因此被忽略。
 - 验证：`tests/test_import_hints.cpp` 的 `testRuntimeTextFieldHints` 追加断言 —— 同一
   运行时 TextField 上正 Thickness 使墨迹像素变多、负 Thickness 使其变少、Sharpness 改变
   抗锯齿边缘；ctest 28/28 通过。
+## FIX-2026-050 characterId==0 的脚本 Sprite 不再套用主时间轴帧（swf4 开场被粉色爪印底盖住）
+
+swf4.swf（Spil《动物收容所》中文版）解析正常、AVM2 也能跑完，但 `--play-game` 画面
+永远停在粉色爪印底，进不了游戏。
+
+根因在 `Vm::applyTimelineFrame`：它把 `characterId == 0` 的对象一律当作主时间轴，
+取 `movie_.frames` 建子对象。而脚本 `new Sprite()` / `new Loader()` 得到的也是
+`characterId == 0`，它们本身没有时间轴；`addChild` 首次建帧（
+`if (!child->timelineBuilt) applyTimelineFrame(child, child->currentFrame)`）时就被塞进
+主时间轴的放置记录。开场元件 lib.Intro 的构造函数（mi=2685：
+`this.loader = new Sprite(); addChild(this.loader)`）创建的正是这种空 Sprite，于是它被
+挂上主时间轴上的粉色爪印底（cid 308：全屏粉色矩形 304 + 爪印层 307），且作为
+addChild 追加的最后一个子对象画在最上层，正好盖住整个开场——底板 3826、logo 314、
+开始游戏 3843、游戏说明 3809 其实都已正确构建并逐节点绘制（像素增量可证），只是被
+这一层覆盖。
+
+- 只有没有父级的文档类根（主时间轴实例）才使用 `movie_.frames`；带父级的
+  `characterId == 0` 对象直接返回、不建子对象（脚本 Sprite 没有时间轴）。
+- 验证：`swfparser.exe swf4.swf --play-game 200 out` 第 199 帧完整显示开场（米色底板、
+  动物收容所 logo、开始游戏/游戏说明/更多资料、语言下拉、音量按钮）；
+  `--click 150:370:338` 点击开始后第 160 帧进入游戏房间界面。
+- 回归：`ctest -C Release --output-on-failure` 28/28 通过。
