@@ -285,6 +285,15 @@ public:
     // 播放循环：推进所有 MovieClip 时间轴后派发 enterFrame 事件（动画驱动）
     void tick();
 
+    // ---- AS3 未捕获异常诊断 ----
+    // 顶层脚本 / 事件监听器 / 定时器回调 / 帧脚本里抛出的 AS3 异常如果没人 catch，
+    // 只中止那一段脚本（Flash 语义），但播放器必须看得见它：否则一个缺失的 API
+    // 会让整段回调静默死掉（典型：GA 埋点抛 Error 后同一 handler 后续逻辑全部不执行）。
+    // 播放器（swfplayer --log / 窗口叠加）用它统计次数并展示首个样本。
+    std::uint64_t uncaughtCount() const { return uncaughtCount_; }
+    // 首个未捕获异常的摘要：消息 + 派发上下文 + AS3 调用栈（空串表示没有）。
+    const std::string& uncaughtSample() const { return uncaughtSample_; }
+
     // ---- AS3 声音回调（由 Player 注入真实音频输出）----
     // play(soundId, loops) 播放嵌入式 DefineSound，返回声道句柄（0=未播放）；
     // stop(handle) 停止该声道。未注入时 Sound.play() 只返回 SoundChannel 不发声
@@ -352,6 +361,10 @@ public:
                const std::vector<std::shared_ptr<Object>>* capturedScope = nullptr);
     Value invokeValue(const Value& fn, const std::vector<Value>& args,
                       std::shared_ptr<Object> thisObj = nullptr);
+    // 派发单个监听器：一个监听器抛出的 AS3 异常不能中断同一次事件派发的其他
+    // 监听器（Flash 每个监听器是独立的栈帧）。这里就地捕获、计数并继续。
+    void invokeListener(const Value& fn, const std::vector<Value>& args,
+                        std::shared_ptr<Object> thisObj, const char* ctx);
     std::shared_ptr<ClassDef> buildClass(int instanceIndex);
     Value constructObject(const Value& cls, const std::vector<Value>& cargs);
     // 按名字取类对象（全名 / 短名）。ABC 里有定义但尚未被 newclass 实例化的类
@@ -372,6 +385,10 @@ public:
     void ensureFirstFrameBuilt(const std::shared_ptr<DisplayObject>& d);
 
 private:
+    std::uint64_t uncaughtCount_ = 0;
+    std::string uncaughtSample_;
+    // 记录一次未捕获异常（计数 + 首个样本 + 受环境变量控制的行日志）。
+    void reportUncaught(const Value& v, const char* ctx);
     std::shared_ptr<std::vector<std::uint8_t>> domainMemoryData_;
     std::function<int(std::uint16_t, int)> soundPlay_;
     std::function<void(int)> soundStop_;

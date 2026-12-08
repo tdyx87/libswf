@@ -3572,6 +3572,65 @@ Value Vm::invokeValue(const Value& fn, const std::vector<Value>& args,
     return Value::undefined();
 }
 
+// 当前事件派发上下文（"enterFrame"/"mouseDown" 等）。监听器内部 exec 的顶层
+// catch 就是未捕获异常的收口处，但那里已经看不到“是谁派发的”，用这个 thread_local
+// 让 reportUncaught 能说出 via=xxx。
+static thread_local const char* g_dispatchCtx_ = nullptr;
+
+void Vm::reportUncaught(const Value& v, const char* ctx) {
+    ++uncaughtCount_;
+    std::string msg;
+    if (v.kind == VKind::Object && v.obj) {
+        auto ni = v.obj->props.find("name");
+        auto mi = v.obj->props.find("message");
+        if (ni != v.obj->props.end()) {
+            const std::string n = ni->second.toString();
+            if (!n.empty() && n != "null") msg = n + ": ";
+        }
+        if (mi != v.obj->props.end()) msg += mi->second.toString();
+        if (msg.empty()) msg = v.obj->className;
+    } else {
+        msg = v.toString();
+    }
+    std::string stack;
+    for (std::size_t i = 0; i < g_callStack_.size() && i < 8; ++i) {
+        const std::uint32_t mi = g_callStack_[g_callStack_.size() - 1 - i];
+        std::string name;
+        if (mi < abc_.methods.size()) name = abc_.methods[mi].name;
+        stack += stack.empty() ? "" : " <- ";
+        stack += name.empty() ? ("mi=" + std::to_string(mi))
+                              : (name + "(mi=" + std::to_string(mi) + ")");
+    }
+    const char* via = g_dispatchCtx_ ? g_dispatchCtx_ : (ctx ? ctx : "?");
+    if (uncaughtSample_.empty())
+        uncaughtSample_ = "msg=" + msg + " ctx=" + (ctx ? ctx : "?") +
+                          " via=" + via + (stack.empty() ? std::string() : (" stack=" + stack));
+    // 打印策略：调试开关打开时每条都打；否则前 5 条 + 每 100 条打一次，
+    // 避免一个每帧都抛的坏回调把日志刷爆。
+    const bool verbose = std::getenv("SWF_EXC_DBG") || std::getenv("SWF_AS_DEBUG") ||
+                         std::getenv("SWF_AS_MISS");
+    if (verbose || uncaughtCount_ <= 5 || (uncaughtCount_ % 100) == 0) {
+        std::string line = "[as] uncaught #" + std::to_string(uncaughtCount_) + ": " + msg +
+                           " ctx=" + (ctx ? ctx : "?") + " via=" + via;
+        if (!stack.empty()) line += " stack=" + stack;
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+}
+
+// Flash 语义：同一次事件派发里每个监听器是独立栈帧，一个监听器内部未捕获的异常
+// 只中止它自己，必须继续调用后面的监听器（否则一个坏 handler 会让整个事件链失效）。
+void Vm::invokeListener(const Value& fn, const std::vector<Value>& args,
+                        std::shared_ptr<Object> thisObj, const char* ctx) {
+    const char* prevCtx = g_dispatchCtx_;
+    g_dispatchCtx_ = ctx;
+    try {
+        invokeValue(fn, args, thisObj);
+    } catch (const AsThrow& t) {
+        reportUncaught(t.value, ctx);
+    }
+    g_dispatchCtx_ = prevCtx;
+}
+
 std::shared_ptr<Object> Vm::boxString(const Value& v) {
     auto so = newObject(ObjKind::String, "String");
     so->props["$str"] = v;
@@ -6557,7 +6616,7 @@ void Vm::registerFlashApi() {
                 const std::vector<Value> snapshot = lit->second;  // 回调可增删监听器
                 for (const std::size_t idx : listenerOrder(node, key, snapshot.size())) {
                     if (flag("$stopImmediate")) break;
-                    invokeValue(snapshot[idx], {ev}, node);
+                    invokeListener(snapshot[idx], {ev}, node, key.c_str());
                 }
             };
             const std::string capKey = "$cap:" + type;
@@ -8421,7 +8480,7 @@ void Vm::dispatchToAll(const std::string& type) {
             const char* flt = std::getenv("SWF_AS_OPS");
             const bool mine = flt && lv.obj && lv.obj->className.find(flt) != std::string::npos;
             if (mine) g_traceOpsActive = true;
-            invokeValue(lv, {Value::object(ev)}, obj);
+            invokeListener(lv, {Value::object(ev)}, obj, type.c_str());
             if (mine) g_traceOpsActive = false;
         }
     }
@@ -8607,7 +8666,7 @@ void Vm::tick() {
             auto lit = to->listeners.find(type);
             if (lit == to->listeners.end()) return;
             const std::vector<Value> ls = lit->second;
-            for (const auto& lv : ls) invokeValue(lv, {Value::object(ev)}, to);
+            for (const auto& lv : ls) invokeListener(lv, {Value::object(ev)}, to, type);
         };
         for (const auto& wp : snap) {
             auto to = wp.lock();
@@ -9379,8 +9438,11 @@ Value Vm::exec(const abc::MethodBody& body, const std::vector<Value>& args,
     // SWF_ADD_CALLER：enterFrame/timer 监听器注册时打印当前 AS3 调用栈，
     // 用来确认泄漏的监听器是游戏 pulse 代码还是 GreenSock ticker 注册的。
     // 栈只存 methodIndex（uint32），打点时才解析名字，避免热路径的字符串拷贝。
-    const bool csActive = std::getenv("SWF_ADD_CALLER") != nullptr;
-    if (csActive) g_callStack_.push_back(body.methodIndex);
+    // AS3 调用栈：常开。开销只是 vector 的 push/pop（容量预留后不分配），
+    // 但 reportUncaught 要靠它说出“异常从哪条调用链抛出来”。
+    const bool csActive = true;
+    if (g_callStack_.capacity() < 256) g_callStack_.reserve(256);
+    g_callStack_.push_back(body.methodIndex);
     // SWF_CLS_ADR：构造器（locals=1）打印 this 类对象地址，验证同名类是否
     // 被重复 newclass 出多个类对象（静态状态因此分叉）。
     if (std::getenv("SWF_CLS_ADR") && thisObj && thisObj->kind == ObjKind::Class) {
@@ -9548,9 +9610,8 @@ Value Vm::exec(const abc::MethodBody& body, const std::vector<Value>& args,
                     in.seek(target);
                 } else if (g_execDepth <= 1) {
                     // 顶层脚本未被捕获：与 Flash 一致地中止该脚本，不终止播放器。
-                    if (std::getenv("SWF_AS_DEBUG") || std::getenv("SWF_AS_MISS"))
-                        std::fprintf(stderr, "[as] uncaught exception: %s\n",
-                                     t.value.toString().c_str());
+                    // 计数与样本无条件记录（播放器日志/窗口叠加读它），行日志仍受开关控制。
+                    reportUncaught(t.value, "topLevel");
                     return Value::undefined();
                 } else {
                     throw;   // 继续向调用方（外层 exec）传播

@@ -44,6 +44,18 @@ public:
         for (const auto& vm : vms_) n += vm->stage.size();
         return n;
     }
+    // 诊断：AVM2 未捕获的 AS3 异常总数与首个样本（窗口播放器写日志/叠加显示用）。
+    // Flash 语义下这类异常只中止那一段脚本，不终止播放，所以没有这个计数就完全看不见。
+    std::uint64_t uncaughtExceptions() const {
+        std::uint64_t n = 0;
+        for (const auto& vm : vms_) n += vm->uncaughtCount();
+        return n;
+    }
+    std::string uncaughtSample() const {
+        for (const auto& vm : vms_)
+            if (!vm->uncaughtSample().empty()) return vm->uncaughtSample();
+        return std::string();
+    }
     // 诊断：在运行时显示树中查找 characterId==cid 的节点，返回其 currentFrame（找不到返回 -1）。
     // 用于"跑到某精灵的某帧时自动存图"（如 swf2 拍手步 stepMC=1042 到 f200）。
     int runtimeSpriteFrame(unsigned cid) const;

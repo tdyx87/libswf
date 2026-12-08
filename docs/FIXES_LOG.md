@@ -2048,3 +2048,33 @@ swf4.swf 的主时间轴（30 帧）用 `prevFrame()` 控制播放头：第 12 �
   均为完整开场且稳定不变；`--click 150:370:338` 点击“开始游戏”后第 160 帧进入
   游戏房间界面，第 199 帧仍在游戏（不再回到开场）。
 - 回归：`ctest -C Release --output-on-failure` 28/28 通过。
+## FIX-2026-052 AS3 未捕获异常接进播放器日志/叠加并计数；监听器异常隔离验证
+
+引擎此前只在 `SWF_AS_DEBUG`/`SWF_AS_MISS` 打开时才打印 `[as] uncaught exception`，
+而 `swfplayer --log` 默认不带这些开关，于是“某个 API 缺失让整段回调静默死掉”这类问题
+在交互式播放器里完全不可见——swf4 的 GA 埋点抛 `Error: Account "" is not valid.` 就是
+这样被藏了一整天。
+
+- `Vm` 新增未捕获异常计数与首个样本（`uncaughtCount()` / `uncaughtSample()`），
+  在顶层 exec 收口处记录：消息 + `ctx`（topLevel）+ `via`（派发行事件类型）+ AS3 调用栈
+  （methodIndex 解析成方法名）。行日志：前 5 条必打、之后每 100 条打一次，`SWF_EXC_DBG`
+  打开时全打。
+- AS3 调用栈改为常开（原仅 `SWF_ADD_CALLER` 下维护），容量预留在 exec 入口一次完成。
+- 事件派发统一走 `invokeListener()`：单个监听器抛出的 AS3 异常就地捕获、计数并继续，
+  不中断同一次派发（`dispatchToAll`、`dispatchEvent` 的三段事件流、`Timer` 回调三处）。
+  Flash 里每个监听器是独立栈帧，一个坏 handler 不应该让整条事件链失效。
+- `Player` 暴露 `uncaughtExceptions()` / `uncaughtSample()`；`swfplayer --log` 在
+  心跳里次数变化时写一行 `[win] uncaught exceptions total=N  first: ...`，退出时再写一次；
+  窗口 FPS 叠加在 N>0 时追加 `exc N`。
+- 验证：`ctest -C Release --output-on-failure` 28/28 通过；`test_avm2_runtime` 新增断言
+  ——同一事件上“抛异常的监听器之后的监听器仍执行”“异常被计数”“样本带 via=boom”。
+  交互式播放器实际运行：日志出现 `[as] uncaught #1: Error: Account "" is not valid.
+  ctx=topLevel via=enterFrame stack=mi=1548` 与 `[win] uncaught exceptions total=1`，
+  窗口叠加显示 `exc 1`；同一 session 跑了一千多 tick 后计数仍为 1（说明该初始化只跑一次）。
+
+GA 这条错误为什么不影响游戏继续跑：异常在**一个 enterFrame 监听器**内部抛出，被该监听器
+自己的顶层 exec 收口（`g_execDepth <= 1`）并返回 undefined，等同于 Flash“中止这一段脚本、
+播放器继续”；同一次派发里其他对象的 enterFrame 监听器照常执行，后续 tick 也不受影响。
+代价只是 GA 初始化没走完、统计不上报，游戏逻辑不依赖它。SWF 里其实带着真实账号
+`UA-6695967-1`（与 `Animal-Shelter.html`、`Main Menu` 相邻），运行期 `Configuration.account`
+取到的是空串——为什么没传进去属另一条线索，本次未继续追。

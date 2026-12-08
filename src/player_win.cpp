@@ -232,12 +232,22 @@ void blitFrame(HDC hdc, int cw, int ch) {
     HFONT oldFont = (HFONT)SelectObject(hdc, GetStockObject(SYSTEM_FIXED_FONT));
     SetBkColor(hdc, RGB(0, 0, 0));
     SetTextColor(hdc, RGB(255, 255, 255));
-    char overlay[128];
-    std::snprintf(overlay, sizeof(overlay),
-                  "FPS: %lld  wall %.1fms  tick %.1f  rast %.1f  skip %zu%%",
-                  g_fps, g_wallMs, g_cpuMs - g_rastMs, g_rastMs,
-                  g_player.sceneCalls() ? 100 * g_player.sceneSkips() / g_player.sceneCalls() : 0);
-    RECT orct{4, 4, 460, 24};
+    char overlay[176];
+    // exc：AS3 未捕获异常总数。Flash 语义下这类异常不终止播放，没计数就完全看不见，
+    // 所以直接摆在叠加层上（有异常时追加，正常片子不受影响）。
+    const unsigned long long exc = static_cast<unsigned long long>(g_player.uncaughtExceptions());
+    if (exc)
+        std::snprintf(overlay, sizeof(overlay),
+                      "FPS: %lld  wall %.1fms  tick %.1f  rast %.1f  skip %zu%%  exc %llu",
+                      g_fps, g_wallMs, g_cpuMs - g_rastMs, g_rastMs,
+                      g_player.sceneCalls() ? 100 * g_player.sceneSkips() / g_player.sceneCalls() : 0,
+                      exc);
+    else
+        std::snprintf(overlay, sizeof(overlay),
+                      "FPS: %lld  wall %.1fms  tick %.1f  rast %.1f  skip %zu%%",
+                      g_fps, g_wallMs, g_cpuMs - g_rastMs, g_rastMs,
+                      g_player.sceneCalls() ? 100 * g_player.sceneSkips() / g_player.sceneCalls() : 0);
+    RECT orct{4, 4, 600, 24};
     DrawTextA(hdc, overlay, -1, &orct, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, oldFont);
 }
@@ -528,6 +538,11 @@ int main(int argc, char** argv) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 timeEndPeriod(1);
+                // 退出时把未捕获异常统计写进 --log（窗口关掉后就只剩这份日志了）。
+                dlog("[win] uncaught exceptions total=%llu%s%s\n",
+                     static_cast<unsigned long long>(g_player.uncaughtExceptions()),
+                     g_player.uncaughtSample().empty() ? "" : "  first: ",
+                     g_player.uncaughtSample().c_str());
                 return 0;
             }
             TranslateMessage(&msg);
@@ -600,9 +615,21 @@ int main(int argc, char** argv) {
                 g_hbRenderUs = 0;
                 g_hbT0 = hnow;
                 if (g_diag && ++g_totalTicks % 48 == 0)
-                    dlog("[win] totalTicks=%lld frameIdx=%lld mainFrame=%d wall=%.2fms cpu=%.2fms rast=%.2fms fps=%lld\n",
+                    dlog("[win] totalTicks=%lld frameIdx=%lld mainFrame=%d wall=%.2fms cpu=%.2fms rast=%.2fms fps=%lld exc=%llu\n",
                          g_totalTicks, frameIdx, g_player.currentFrame(), g_wallMs, g_cpuMs,
-                         g_rastMs, g_fps);
+                         g_rastMs, g_fps,
+                         static_cast<unsigned long long>(g_player.uncaughtExceptions()));
+                // AS3 未捕获异常：次数变化时记一行（含首个样本），不再等退出。
+                {
+                    static unsigned long long lastExc = 0;
+                    const unsigned long long now = g_player.uncaughtExceptions();
+                    if (now != lastExc) {
+                        lastExc = now;
+                        dlog("[win] uncaught exceptions total=%llu%s%s\n", now,
+                             g_player.uncaughtSample().empty() ? "" : "  first: ",
+                             g_player.uncaughtSample().c_str());
+                    }
+                }
             }
         }
         g_hbTickUs += cpuUs;

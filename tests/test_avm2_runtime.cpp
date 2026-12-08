@@ -222,6 +222,33 @@ int main() {
         check(!call(vm, child.obj, "dispatchEvent", {ev3}).toBool(),
               "dispatchEvent returns false for cancelled events");
 
+        // 单个监听器抛 AS3 异常不能中断同一次事件派发的其他监听器。
+        // Flash 里每个监听器是独立栈帧；swf4 的 GA 埋点就是这种情况（Error 抛出后
+        // 同一次 enterFrame 派发里的其他监听器和后续 tick 照常执行），所以这里既断言
+        // "后面的监听器仍执行"，也断言异常被计数且带上了派发上下文。
+        {
+            const Value tgt = make(vm, "Sprite");
+            int boomCalls = 0, afterCalls = 0;
+            const std::uint64_t baseExc = vm.uncaughtCount();
+            const Value boom = nativeFn(vm, "boom", [&vm](const std::vector<Value>&) -> Value {
+                runBody(vm, {0x24, 7, 0x03});   // pushbyte 7; throw -> 最外层 exec 收口
+                return Value::undefined();
+            }, &boomCalls);
+            const Value afterFn = nativeFn(vm, "after", [](const std::vector<Value>&) -> Value {
+                return Value::undefined();
+            }, &afterCalls);
+            call(vm, tgt.obj, "addEventListener", {Value::str("boom"), boom});
+            call(vm, tgt.obj, "addEventListener", {Value::str("boom"), afterFn});
+            const Value evb = make(vm, "Event", {Value::str("boom")});
+            call(vm, tgt.obj, "dispatchEvent", {evb});
+            check(boomCalls == 1, "throwing listener is invoked once");
+            check(afterCalls == 1, "listener registered after the throwing one still runs");
+            check(vm.uncaughtCount() == baseExc + 1,
+                  "uncaught AS3 error inside a listener is counted");
+            check(vm.uncaughtSample().find("via=boom") != std::string::npos,
+                  "uncaught sample records the dispatch context");
+        }
+
         // removeEventListener 按 capture 分离
         call(vm, parent.obj, "removeEventListener", {Value::str("ping"), fnParent});
         check(call(vm, parent.obj, "hasEventListener", {Value::str("ping")}).toBool(),
