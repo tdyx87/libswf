@@ -2027,3 +2027,24 @@ addChild 追加的最后一个子对象画在最上层，正好盖住整个开�
   动物收容所 logo、开始游戏/游戏说明/更多资料、语言下拉、音量按钮）；
   `--click 150:370:338` 点击开始后第 160 帧进入游戏房间界面。
 - 回归：`ctest -C Release --output-on-failure` 28/28 通过。
+## FIX-2026-051 nextFrame()/prevFrame() 未实现导致时间轴停不到菜单帧（swf4 开场/菜单反复重建）
+
+swf4.swf 的主时间轴（30 帧）用 `prevFrame()` 控制播放头：第 12 帧（0 基 11）停住等
+加载，第 29 帧（0 基 28）停在菜单帧。而引擎完全没有实现 `MovieClip.nextFrame` /
+`prevFrame`，`findpropstrict prevFrame; callpropvoid` 落到 undefined 被静默忽略，
+时间轴继续播到末尾后绕回第 1 帧，每绕一圈就重跑第 24 帧（0 基 23）的 `_init` 与
+第 25 帧的 `init`，反复 `addChild` 新的 lib.Intro（曾抓到 7 份 cid=3866 / 7 份 cid=131），
+表现为开场闪回、菜单被反复重建。
+
+- `MovieClip` 注册 `nextFrame()`/`prevFrame()`：按 Flash 语义移到相邻帧并
+  `playing = false`，并执行该帧的 `addFrameScript`（与 `gotoAndStop` 一致，
+  用 `lastScriptFrame` 防止重复进入同一帧）。
+- 主时间轴上的 `prevFrame()` 区分两种用法：末尾两帧（`currentFrame >= total-2`）
+  的自停是“停在菜单帧”，保留停止；更早的停帧是 preloader 的“等待加载”循环，
+  本地整片是一次性解锁、等待条件永远已满足，真停下来就再也不会被唤醒
+  （实测会停在发布商 game.com.cn 开机动画，走不到第 24 帧的 init），此时按
+  “加载已完成”继续放一帧。
+- 验证：`swfparser.exe swf4.swf --play-game 200 _f1`（不点击）第 40/120/199 帧
+  均为完整开场且稳定不变；`--click 150:370:338` 点击“开始游戏”后第 160 帧进入
+  游戏房间界面，第 199 帧仍在游戏（不再回到开场）。
+- 回归：`ctest -C Release --output-on-failure` 28/28 通过。

@@ -7324,6 +7324,67 @@ void Vm::registerFlashApi() {
             return Value::undefined();
         };
         c->classDef->instanceMembers.push_back(gas);
+        // nextFrame()/prevFrame()：Flash 语义是"移到下一/上一帧并停住"。
+        // 此前两个方法都没实现，调用落到 undefined 被当 no-op；而预加载/菜单屏
+        // 普遍靠它们控制播放头：swf4.swf（《动物收容所》）主时间轴第 12 帧用
+        // prevFrame() 停在加载帧等待、第 29 帧用 prevFrame() 把播放头定在菜单帧。
+        // 丢失后时间轴会不停绕回第 1 帧，每圈重跑第 24 帧的 init，开场被反复重建。
+        auto stepFrame = [this](std::shared_ptr<Object> self, int delta) -> Value {
+            if (!self || !self->display) return Value::undefined();
+            auto d = self->display;
+            const std::vector<Frame>* frames = nullptr;
+            if (d->characterId) {
+                auto it = movie_.characters.find(d->characterId);
+                if (it != movie_.characters.end() && it->second &&
+                    it->second->kind == Character::Kind::Sprite)
+                    frames = &it->second->spriteFrames;
+            } else if (!d->parent) {
+                frames = &movie_.frames;      // 主时间轴只在文档类根上推进
+            }
+            if (!frames || frames->empty()) return Value::undefined();
+            const int total = static_cast<int>(frames->size());
+            // 主时间轴上的 prevFrame() 分两种语义：
+            //   * 末尾两帧的自停："停在菜单/最后一帧"的惯用法（swf4 第 29 帧），保留 stop。
+            //   * 更早的停帧：preloader 的"等待加载"循环。本地整片是一次性解锁，
+            //     等待条件永远已满足；若真停下来就再也不会被唤醒（swf4 会卡在发布商
+            //     开机动画，永远走不到第 24 帧的 init）。此时按"加载已完成"再放一帧。
+            const bool rootPark = !d->parent && !d->characterId && delta < 0;
+            if (rootPark && d->currentFrame < total - 2) {
+                int idx = std::min(d->currentFrame + 1, total - 1);
+                d->currentFrame = idx;
+                d->playing = true;
+                applyTimelineFrame(d, idx);
+                const bool re = (d->lastScriptFrame == idx);
+                d->lastScriptFrame = idx;
+                auto fs = d->frameScripts.find(idx);
+                if (!re && fs != d->frameScripts.end() && fs->second.kind == VKind::Object && fs->second.obj)
+                    invokeValue(fs->second, {}, self);
+                return Value::undefined();
+            }
+            int idx = d->currentFrame + delta;
+            if (idx < 0) idx = 0;
+            if (idx >= total) idx = total - 1;
+            d->currentFrame = idx;
+            d->playing = false;               // Flash：移到该帧并停止播放
+            applyTimelineFrame(d, idx);
+            // 与 gotoAndStop 一致：到达新帧时执行该帧的 addFrameScript。
+            const bool reenter = (d->lastScriptFrame == idx);
+            d->lastScriptFrame = idx;
+            auto fs = d->frameScripts.find(idx);
+            if (!reenter && fs != d->frameScripts.end() && fs->second.kind == VKind::Object && fs->second.obj)
+                invokeValue(fs->second, {}, self);
+            return Value::undefined();
+        };
+        Member nf; nf.kind = Member::Method; nf.name = "nextFrame";
+        nf.native = [stepFrame](std::shared_ptr<Object> self, const std::vector<Value>&) -> Value {
+            return stepFrame(self, 1);
+        };
+        c->classDef->instanceMembers.push_back(nf);
+        Member pf; pf.kind = Member::Method; pf.name = "prevFrame";
+        pf.native = [stepFrame](std::shared_ptr<Object> self, const std::vector<Value>&) -> Value {
+            return stepFrame(self, -1);
+        };
+        c->classDef->instanceMembers.push_back(pf);
     }
     {
         auto c = mkClass("TextField", ObjKind::TextField);
